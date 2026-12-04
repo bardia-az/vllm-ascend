@@ -39,3 +39,17 @@ def test_dflex_v2_dispatch(layout):
 def test_dflex_v1_requires_v2():
     with pytest.raises(ValueError, match="VLLM_USE_V2_MODEL_RUNNER=1"):
         get_spec_decode_method("dflex", None, torch.device("cpu"), None)
+
+
+def test_dflex_v2_dispatches_tree_only_when_enabled():
+    spec = SimpleNamespace(
+        method="dflex",
+        enforce_eager=False,
+        dflex_tree=object(),
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"sample_from_anchor": True})),
+        use_dspark=lambda: False,
+    )
+    config = SimpleNamespace(speculative_config=spec)
+    with patch("vllm_ascend.worker.v2.spec_decode.dflash.tree_speculator.DFlexTreeSpeculator") as tree:
+        assert init_speculator(config, torch.device("cpu")) is tree.return_value
+        tree.assert_called_once_with(config, torch.device("cpu"))

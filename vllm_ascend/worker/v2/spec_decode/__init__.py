@@ -55,6 +55,10 @@ def init_speculator(
             layout = getattr(draft.hf_config, "dflash_config", None) or {}
             if layout.get("sample_from_anchor") is not True:
                 raise ValueError("DFlex requires a draft checkpoint with sample_from_anchor=True.")
+            if getattr(speculative_config, "dflex_tree", None) is not None:
+                from vllm_ascend.worker.v2.spec_decode.dflash.tree_speculator import DFlexTreeSpeculator
+
+                return DFlexTreeSpeculator(vllm_config, device)
         elif "DFlash2DraftModel" in draft.architectures:
             from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import (
                 AscendDFlash2Speculator,

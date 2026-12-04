@@ -1,0 +1,362 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Revealed-prefix DFlex for the single-device eager V2 runner."""
+
+import copy
+import time
+from contextlib import contextmanager
+
+import torch
+from vllm.config import get_layers_from_vllm_config
+from vllm.forward_context import set_forward_context
+from vllm.logger import logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.v1.outputs import DraftTokenIds
+from vllm.v1.spec_decode.dflex_tree import (
+    rank_events,
+    refill_tree,
+    truncate_at_stop,
+    verification_tree,
+)
+
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
+from vllm_ascend.ops.rotary_embedding import update_cos_sin
+from vllm_ascend.utils import lmhead_tp_enable
+from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
+from vllm_ascend.worker.v2.spec_decode.dflash.tree_attention import TreeAttention, TreeSegment, ancestor_mask
+
+
+def eligible(params):
+    """The tree walker uses raw target argmax. Other requests use the target sampler."""
+    return (
+        params is not None
+        and params.temperature == 0
+        and params.min_tokens == 0
+        and params.repetition_penalty == 1
+        and params.frequency_penalty == 0
+        and params.presence_penalty == 0
+        and not any(
+            (
+                params.structured_outputs,
+                params.logit_bias,
+                params.allowed_token_ids,
+                params.bad_words,
+                params.extra_args,
+                params.thinking_token_budget,
+                params.trace_decode_token_ids,
+                params.logprob_token_ids,
+                params.stop,
+                params.repetition_detection,
+            )
+        )
+    )
+
+
+class DFlexTreeSpeculator(AscendDFlashSpeculator):
+    def __init__(self, config, device):
+        super().__init__(config, device)
+        self.policy = self.speculative_config.dflex_tree
+        self.capacity = self.policy.node_capacity(self.num_speculative_steps)
+        if not config.model_config.enforce_eager or self.requires_non_causal:
+            raise ValueError("DFlex trees require eager execution and a causal revealed-prefix checkpoint")
+        parallel = config.parallel_config
+        if max(parallel.world_size, parallel.data_parallel_size, parallel.prefill_context_parallel_size) != 1:
+            raise ValueError("DFlex trees currently require a single device")
+        if config.model_config.hf_config.model_type != "qwen3" or config.lora_config or config.kv_transfer_config:
+            raise ValueError("DFlex trees support local text-only Qwen3 serving without adapters")
+        if config.watermark_config or config.model_config.logits_processors:
+            raise ValueError("DFlex trees require the standard target logit processors")
+        if (
+            lmhead_tp_enable()
+            or parallel.enable_batch_sharded_sampling
+            or config.speculative_config.use_local_argmax_reduction
+        ):
+            raise ValueError("DFlex trees require full local target and draft logits")
+        if self.policy.num_correction_candidates > self.vocab_size - int(self.policy.skip_original_correction):
+            raise ValueError("DFlex correction count exceeds the available vocabulary")
+        self.requests = {}
+        self.pending = {}
+        self.repair_coverage = {}
+        self.scheduled_trees = None
+        self.active = []
+        self.gather = None
+        self.target_attention = None
+
+    def set_attn(self, *args, **kwargs):
+        super().set_attn(*args, **kwargs)
+        layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
+        for layer in layers.values():
+            impl = layer.impl
+            if (
+                type(impl) is not AscendAttentionBackendImpl
+                or impl.sliding_window
+                or impl.sinks is not None
+                or impl.alibi_slopes is not None
+                or impl.enable_c8_quant
+                or impl.kv_sharing_target_layer_name
+            ):
+                raise ValueError("DFlex trees require full-attention Ascend GQA and unquantized private KV")
+        if self.model.draft_id_to_target_id is not None:
+            raise ValueError("DFlex trees require a full-vocabulary drafter")
+
+    def register_request(self, request):
+        params = request.sampling_params
+        if eligible(params):
+            stops = set(params.stop_token_ids or ())
+            if not params.ignore_eos:
+                stops.update(params.all_stop_token_ids)
+            self.requests[request.req_id] = (min(self.max_model_len, request.prompt_len + params.max_tokens), stops)
+        elif self.policy.log_rounds:
+            logger.info("DFlex target-only request=%s", request.req_id)
+
+    def discard_request(self, req_id):
+        self.requests.pop(req_id, None)
+        self.pending.pop(req_id, None)
+        self.repair_coverage.pop(req_id, None)
+
+    @contextmanager
+    def _stage(self, name):
+        if not self.policy.log_rounds:
+            yield
+            return
+        # Synchronized diagnostics are opt-in so they do not affect timing runs.
+        torch.npu.synchronize()
+        start = time.perf_counter()
+        yield
+        torch.npu.synchronize()
+        logger.info("DFlex stage=%s ms=%.3f", name, (time.perf_counter() - start) * 1000)
+
+    def _draft_forward(self, ids, positions, attention, base_metadata):
+        if len(ids) > self.max_num_tokens:
+            raise ValueError(
+                f"Packed DFlex refill needs {len(ids)} query rows, exceeding max_num_batched_tokens="
+                f"{self.max_num_tokens}. Increase the batch budget or reduce the branch count/depth."
+            )
+        device = self.device
+        positions = torch.tensor(positions, device=device, dtype=torch.long)
+        ids = torch.tensor(ids, device=device, dtype=torch.int32)
+        # No draft query writes to persistent pages. The scratch K/V stays with
+        # this forward, separate from the committed context precomputed by DFlash.
+        metadata = {}
+        for name in self.draft_attn_layer_names:
+            meta = copy.copy(base_metadata[name])
+            meta.dflex_tree = attention
+            meta.num_actual_tokens = len(ids)
+            metadata[name] = meta
+        update_cos_sin(positions)
+        with set_forward_context(metadata, self.vllm_config, num_tokens=len(ids), slot_mapping={}):
+            return self.model(input_ids=ids, positions=positions, inputs_embeds=None)
+
+    def _make_tree(self, req, anchor, position, blind_ids, depth, stops, base_metadata):
+        block = self.num_speculative_steps
+        blind = truncate_at_stop(blind_ids[:depth].tolist(), stops)
+        width = len(blind)
+        ar_ids = [anchor, *blind[:-1]]
+        segment = TreeSegment(req, 0, width, position)
+        ar_attention = TreeAttention([segment], capture_ar=True)
+        with self._stage("ar_score"):
+            ar_hidden = self._draft_forward(ar_ids, range(position, position + width), ar_attention, base_metadata)
+            logits = self.model.compute_logits(ar_hidden)
+            events = rank_events(
+                logits,
+                blind_ids[:width],
+                self.policy.num_rejection_points,
+                self.policy.num_correction_candidates,
+                rank_full=self.policy.rank_full_block
+                and (not self.policy.always_verify_original or (depth > width and blind[-1] not in stops)),
+                skip_original=self.policy.skip_original_correction,
+            )
+            del logits
+        tree, plans = refill_tree(anchor, blind, events, self.parallel_drafting_token_id, block, depth, stops)
+        # The AR forward already computed the anchor and every retained real
+        # row through blind[-2]. Reuse its K/V at every layer and its output
+        # logits for refill predictions that start directly on the shared path.
+        cached = [0]
+        for token in ar_ids[1:]:
+            child = tree.children[cached[-1]].get(token)
+            if child is None:
+                break
+            cached.append(child)
+        cached_set = set(cached)
+        fresh = [i for i in range(len(tree.tokens)) if i not in cached_set]
+        with self._stage("refill"):
+            columns = cached + fresh
+            parts = [ar_hidden[: len(cached)]]
+            if fresh:
+                mask = ancestor_mask(tree, fresh, columns, self.device)
+                seg = TreeSegment(req, 0, len(fresh), position, mask, list(range(len(cached))))
+                attention = TreeAttention([seg], ar_cache=ar_attention.saved)
+                parts.append(
+                    self._draft_forward(
+                        [tree.tokens[i] for i in fresh],
+                        [position + tree.depths[i] for i in fresh],
+                        attention,
+                        base_metadata,
+                    )
+                )
+            offsets = {node: i for i, node in enumerate(columns)}
+            needed = sorted({row for plan in plans for row in plan.rows})
+            predictions = {}
+            if needed:
+                hidden = torch.cat(parts)[[offsets[row] for row in needed]]
+                predictions = dict(zip(needed, self.model.compute_logits(hidden).argmax(-1).tolist()))
+            paths = [truncate_at_stop(plan.prefix + [predictions[i] for i in plan.rows], stops) for plan in plans]
+        original = blind if self.policy.always_verify_original else []
+        verify = verification_tree(anchor, paths, self.capacity, original)
+        if self.policy.log_rounds:
+            repairs = verification_tree(anchor, paths, sum(map(len, paths)))
+            extra = len(blind) - repairs.matching_depth(blind)
+            pruned = len(repairs.tokens) + (extra if original else 0) - len(verify.tokens)
+            repair_budget = verification_tree(anchor, paths, self.capacity)
+            displaced = sum(
+                verify.matching_depth(repair_budget.tokens[j] for j in repair_budget.path(i)[1:]) < depth_i
+                for i, depth_i in enumerate(repair_budget.depths)
+            )
+            self.repair_coverage[self.input_batch.req_ids[req]] = repairs
+            logger.info(
+                "DFlex events=%s paths=%d ar_rows=%d refill_rows=%d reused_rows=%d "
+                "verify_nodes=%d depth=%d original_extra_nodes=%d pruned=%d displaced_repair_nodes=%d",
+                events,
+                len(paths),
+                width,
+                len(fresh),
+                len(cached),
+                len(verify.tokens) - 1,
+                max(verify.depths),
+                extra,
+                pruned,
+                displaced,
+            )
+        return verify
+
+    def _generate_draft(self, num_reqs, num_tokens_padded, attn_metadata, *args, **kwargs):
+        with self._stage("blind"):
+            super()._generate_draft(num_reqs, num_tokens_padded, attn_metadata, *args, **kwargs)
+        # The shared proposer prepares context KV and the blind query metadata.
+        self._blind_metadata = attn_metadata
+
+    def propose(self, input_batch, *args, dummy_run=False, **kwargs):
+        self._blind_metadata = None
+        if not dummy_run and not any(req in self.requests for req in input_batch.req_ids):
+            self.scheduled_trees = DraftTokenIds(list(input_batch.req_ids), [[] for _ in input_batch.req_ids])
+            return self.draft_tokens.new_zeros((input_batch.num_reqs, self.capacity))
+        blind_ids = super().propose(input_batch, *args, dummy_run=dummy_run, **kwargs)
+        output = blind_ids.new_zeros((input_batch.num_reqs, self.capacity))
+        if dummy_run:
+            return output
+        anchors = self.input_buffers.input_ids[: input_batch.num_reqs * self.num_query_per_req : self.num_query_per_req]
+        positions = self.input_buffers.positions[
+            : input_batch.num_reqs * self.num_query_per_req : self.num_query_per_req
+        ]
+        starts = torch.stack((anchors, positions), 1).tolist()
+        scheduled = []
+        for i, (req_id, (anchor, position)) in enumerate(zip(input_batch.req_ids, starts)):
+            self.pending.pop(req_id, None)
+            path_ids = []
+            settings = self.requests.get(req_id)
+            if settings is not None:
+                end, stops = settings
+                depth = min(
+                    self.policy.max_verify_depth or self.num_speculative_steps,
+                    self.max_model_len - position - 1,
+                    end - position - 1,
+                )
+                if depth > 0 and position >= input_batch.prefill_len_np[i] and anchor not in stops:
+                    tree = self._make_tree(i, anchor, position, blind_ids[i], depth, stops, self._blind_metadata)
+                    path_ids = tree.tokens[1:]
+                    self.pending[req_id] = tree
+                    output[i, : len(path_ids)] = output.new_tensor(path_ids)
+            scheduled.append(path_ids)
+        self.scheduled_trees = DraftTokenIds(list(input_batch.req_ids), scheduled)
+        return output
+
+    def prepare_tree_verification(self, batch, metadata):
+        self.active = []
+        self.gather = None
+        self.target_attention = None
+        if not batch.num_draft_tokens:
+            return
+        segments = []
+        for i, req in enumerate(batch.req_ids):
+            start, end = map(int, batch.query_start_loc_np[i : i + 2])
+            context = int(batch.num_computed_tokens_np[i])
+            seg = TreeSegment(i, start, end, context)
+            n = int(batch.num_draft_tokens_per_req[i])
+            if n:
+                tree = self.pending.pop(req)
+                if end - start != n + 1 or n >= len(tree.tokens):
+                    raise RuntimeError("scheduled DFlex tree and worker layout disagree")
+                rows = range(n + 1)
+                seg.visible = ancestor_mask(tree, rows, rows, self.device)
+                batch.positions[start:end] = batch.positions.new_tensor(tree.depths[: n + 1]) + context
+                self.active.append((i, start, n + 1, tree))
+            segments.append(seg)
+        update_cos_sin(batch.positions)
+        self.target_attention = TreeAttention(segments, write_target=True)
+        for meta in metadata.values():
+            meta.dflex_tree = self.target_attention
+        if self.policy.log_rounds:
+            torch.npu.synchronize()
+            self.verify_start = time.perf_counter()
+            logger.info("DFlex target_batch rows=%d padded=%d", batch.num_tokens, batch.num_tokens_after_padding)
+
+    def select_target_path(self, batch, logits):
+        if not self.active:
+            return
+        winners = logits.argmax(-1).tolist()
+        dest, source = [], []
+        for idx, start, count, tree in self.active:
+            offset = int(batch.cu_num_logits_np[idx])
+            prediction = winners[offset : offset + count]
+            path = tree.accept(prediction, count)
+            if self.policy.log_rounds:
+                repairs = self.repair_coverage.pop(batch.req_ids[idx])
+                original_gain = len(path) - 1 - repairs.matching_depth(tree.tokens[j] for j in path[1:])
+            end, stops = self.requests[batch.req_ids[idx]]
+            if len(path) > 1 and (
+                tree.tokens[path[-1]] in stops or batch.num_computed_tokens_np[idx] + len(path) >= end
+            ):
+                # Emit the terminal match directly from its parent. No bonus
+                # and no persistent KV entry are needed after a terminal token.
+                path.pop()
+            length = len(path)
+            src = [start + j for j in path]
+            dst = list(range(start, start + length))
+            dest.extend(dst)
+            source.extend(src)
+            # Present the valid path to the ordinary greedy rejection sampler.
+            # Its existing stop, bonus, output-logprob and accounting rules apply.
+            logits[offset : offset + length] = logits[[offset + j for j in path]]
+            batch.input_ids[start : start + length] = batch.input_ids[src]
+            batch.positions[start : start + length] = batch.positions[src]
+            if length < count:
+                # The next slot represents a missing child. Force a mismatch
+                # with this parent's actual argmax, even when a sibling has it.
+                batch.input_ids[start + length] = (prediction[path[-1]] + 1) % logits.shape[-1]
+            if self.policy.log_rounds:
+                logger.info(
+                    "DFlex request=%s scheduled_nodes=%d accepted=%d committed=%d target_rows=%d original_gain=%d",
+                    batch.req_ids[idx],
+                    count - 1,
+                    length - 1,
+                    length,
+                    count,
+                    original_gain,
+                )
+        self.gather = (torch.tensor(dest, device=self.device), torch.tensor(source, device=self.device))
+        self.target_attention.commit(*self.gather)
+        if self.policy.log_rounds:
+            torch.npu.synchronize()
+            logger.info("DFlex stage=verify ms=%.3f", (time.perf_counter() - self.verify_start) * 1000)
+
+    def compact_features(self, hidden, aux):
+        if self.gather is not None:
+            dest, source = self.gather
+            seen = set()
+            for h in (hidden, *(aux or ())):
+                if h.data_ptr() in seen:
+                    continue
+                seen.add(h.data_ptr())
+                h[dest] = h[source]
+        self.gather = None
+        self.active = []
+        self.target_attention = None
