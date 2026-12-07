@@ -14,6 +14,7 @@ from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.spec_decode.dflex_tree import (
     rank_events,
     refill_tree,
+    rejection_log_odds,
     truncate_at_stop,
     verification_tree,
 )
@@ -71,7 +72,10 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
             or config.speculative_config.use_local_argmax_reduction
         ):
             raise ValueError("DFlex trees require full local target and draft logits")
-        if self.policy.num_correction_candidates > self.vocab_size - int(self.policy.skip_original_correction):
+        if (
+            self.policy.redraft_method == "ar-correction"
+            and self.policy.num_correction_candidates > self.vocab_size - int(self.policy.skip_original_correction)
+        ):
             raise ValueError("DFlex correction count exceeds the available vocabulary")
         self.requests = {}
         self.pending = {}
@@ -150,41 +154,50 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
         block = self.num_speculative_steps
         blind = truncate_at_stop(blind_ids[:depth].tolist(), stops)
         width = len(blind)
-        ar_ids = [anchor, *blind[:-1]]
-        segment = TreeSegment(req, 0, width, position)
-        ar_attention = TreeAttention([segment], capture_ar=True)
-        with self._stage("ar_score"):
-            ar_hidden = self._draft_forward(ar_ids, range(position, position + width), ar_attention, base_metadata)
-            logits = self.model.compute_logits(ar_hidden)
+        diffusion = self.policy.scoring_method == "diffusion-prefix"
+        corrections = self.policy.num_correction_candidates if self.policy.redraft_method == "ar-correction" else 0
+        ar_ids = []
+        ar_hidden = None
+        ar_cache = {}
+        logits = None
+        with self._stage("diffusion_rank" if diffusion else "ar_score"):
+            if not diffusion or corrections:
+                ar_ids = [anchor, *blind[:-1]]
+                ar_attention = TreeAttention([TreeSegment(req, 0, width, position)], capture_ar=True)
+                ar_hidden = self._draft_forward(ar_ids, range(position, position + width), ar_attention, base_metadata)
+                logits = self.model.compute_logits(ar_hidden)
+                ar_cache = ar_attention.saved
             events = rank_events(
                 logits,
                 blind_ids[:width],
                 self.policy.num_rejection_points,
-                self.policy.num_correction_candidates,
+                corrections,
                 rank_full=self.policy.rank_full_block
                 and (not self.policy.always_verify_original or (depth > width and blind[-1] not in stops)),
                 skip_original=self.policy.skip_original_correction,
+                blind_log_odds=self._blind_log_odds[req, :width] if diffusion else None,
             )
             del logits
         tree, plans = refill_tree(anchor, blind, events, self.parallel_drafting_token_id, block, depth, stops)
         # The AR forward already computed the anchor and every retained real
         # row through blind[-2]. Reuse its K/V at every layer and its output
         # logits for refill predictions that start directly on the shared path.
-        cached = [0]
+        cached = [0] if ar_ids else []
         for token in ar_ids[1:]:
             child = tree.children[cached[-1]].get(token)
             if child is None:
                 break
             cached.append(child)
         cached_set = set(cached)
-        fresh = [i for i in range(len(tree.tokens)) if i not in cached_set]
+        needed = sorted({row for plan in plans for row in plan.rows})
+        fresh = [i for i in range(len(tree.tokens)) if i not in cached_set] if needed else []
         with self._stage("refill"):
             columns = cached + fresh
-            parts = [ar_hidden[: len(cached)]]
+            parts = [ar_hidden[: len(cached)]] if ar_hidden is not None else []
             if fresh:
                 mask = ancestor_mask(tree, fresh, columns, self.device)
                 seg = TreeSegment(req, 0, len(fresh), position, mask, list(range(len(cached))))
-                attention = TreeAttention([seg], ar_cache=ar_attention.saved)
+                attention = TreeAttention([seg], ar_cache=ar_cache)
                 parts.append(
                     self._draft_forward(
                         [tree.tokens[i] for i in fresh],
@@ -194,7 +207,6 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                     )
                 )
             offsets = {node: i for i, node in enumerate(columns)}
-            needed = sorted({row for plan in plans for row in plan.rows})
             predictions = {}
             if needed:
                 hidden = torch.cat(parts)[[offsets[row] for row in needed]]
@@ -217,7 +229,7 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                 "verify_nodes=%d depth=%d original_extra_nodes=%d pruned=%d displaced_repair_nodes=%d",
                 events,
                 len(paths),
-                width,
+                len(ar_ids),
                 len(fresh),
                 len(cached),
                 len(verify.tokens) - 1,
@@ -227,6 +239,23 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                 displaced,
             )
         return verify
+
+    def sample_draft(self, hidden_states, positions, idx_mapping, temperature, seeds, draft_step, draft_logits):
+        if self.policy.scoring_method == "ar-prefix":
+            return super().sample_draft(
+                hidden_states, positions, idx_mapping, temperature, seeds, draft_step, draft_logits
+            )
+        # The tree config requires greedy sampling with full local logits.
+        logits = self.model.compute_logits(hidden_states)
+        sampled = logits.argmax(-1)
+        self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+        # Rows are request-major, as in the shared proposer's draft_tokens buffer.
+        # Bound the temporary FP32 vocabulary workspace to one blind block.
+        width = self.num_speculative_steps
+        self._blind_log_odds = torch.stack(
+            [rejection_log_odds(rows, ids) for rows, ids in zip(logits.split(width), sampled.split(width))]
+        )
+        return sampled
 
     def _generate_draft(self, num_reqs, num_tokens_padded, attn_metadata, *args, **kwargs):
         with self._stage("blind"):
