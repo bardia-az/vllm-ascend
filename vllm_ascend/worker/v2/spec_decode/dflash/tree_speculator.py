@@ -3,7 +3,7 @@
 
 import copy
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import torch
 from vllm.config import get_layers_from_vllm_config
@@ -129,15 +129,15 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
         torch.npu.synchronize()
         logger.info("DFlex stage=%s ms=%.3f", name, (time.perf_counter() - start) * 1000)
 
-    def _draft_forward(self, ids, positions, attention, base_metadata):
+    def _draft_forward(self, ids, positions, attention, base_metadata, *, private_rope=False):
         if len(ids) > self.max_num_tokens:
             raise ValueError(
                 f"Packed DFlex refill needs {len(ids)} query rows, exceeding max_num_batched_tokens="
                 f"{self.max_num_tokens}. Increase the batch budget or reduce the branch count/depth."
             )
         device = self.device
-        positions = torch.tensor(positions, device=device, dtype=torch.long)
-        ids = torch.tensor(ids, device=device, dtype=torch.int32)
+        positions = torch.as_tensor(positions, device=device, dtype=torch.long)
+        ids = torch.as_tensor(ids, device=device, dtype=torch.int32)
         # No draft query writes to persistent pages. The scratch K/V stays with
         # this forward, separate from the committed context precomputed by DFlash.
         metadata = {}
@@ -146,8 +146,14 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
             meta.dflex_tree = attention
             meta.num_actual_tokens = len(ids)
             metadata[name] = meta
-        update_cos_sin(positions)
-        with set_forward_context(metadata, self.vllm_config, num_tokens=len(ids), slot_mapping={}):
+        if private_rope:
+            from vllm_ascend.ops.rotary_embedding import private_cos_sin
+
+            rope = private_cos_sin(positions)
+        else:
+            update_cos_sin(positions)
+            rope = nullcontext()
+        with rope, set_forward_context(metadata, self.vllm_config, num_tokens=len(ids), slot_mapping={}):
             return self.model(input_ids=ids, positions=positions, inputs_embeds=None)
 
     def _make_tree(self, req, anchor, position, blind_ids, depth, stops, base_metadata):

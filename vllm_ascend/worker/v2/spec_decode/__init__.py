@@ -56,6 +56,10 @@ def init_speculator(
             if layout.get("sample_from_anchor") is not True:
                 raise ValueError("DFlex requires a draft checkpoint with sample_from_anchor=True.")
             if getattr(speculative_config, "dflex_tree", None) is not None:
+                if speculative_config.dflex_tree.mode == "ssd":
+                    from vllm_ascend.worker.v2.spec_decode.dflash.ssd_speculator import DFlexSSDSpeculator
+
+                    return DFlexSSDSpeculator(vllm_config, device)
                 from vllm_ascend.worker.v2.spec_decode.dflash.tree_speculator import DFlexTreeSpeculator
 
                 return DFlexTreeSpeculator(vllm_config, device)

@@ -17,6 +17,7 @@
 
 import math
 import os
+from contextlib import contextmanager
 
 import torch
 import torch_npu
@@ -193,6 +194,22 @@ def update_cos_sin(positions):
 
 def get_cos_and_sin_slice():
     return _cos_slice, _sin_slice
+
+
+@contextmanager
+def private_cos_sin(positions):
+    """Eager side-stream forward. Leave the target's backing buffers untouched."""
+    global _cos_slice, _sin_slice
+    previous = _cos_slice, _sin_slice
+    try:
+        if _cos_sin_cache is not None and _cos is not None:
+            pair = _cos_sin_cache.index_select(0, positions).view(len(positions), 2, -1)
+            cos, sin = pair.repeat(1, 1, 2).unbind(1)
+            _cos_slice = cos.reshape(1, len(positions), 1, -1).contiguous()
+            _sin_slice = sin.reshape(1, len(positions), 1, -1).contiguous()
+        yield
+    finally:
+        _cos_slice, _sin_slice = previous
 
 
 def rope_forward_oot(

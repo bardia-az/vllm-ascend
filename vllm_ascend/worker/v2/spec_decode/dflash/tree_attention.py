@@ -15,7 +15,7 @@ class TreeSegment:
     context: int
     # Columns after the committed context are cached AR rows, then fresh rows.
     visible: torch.Tensor | None = None
-    cached_rows: list[int] = field(default_factory=list)
+    cached_rows: list[int] | slice = field(default_factory=list)
 
 
 def ancestor_mask(tree, rows, columns, device):
@@ -34,11 +34,12 @@ def page_view(cache, head_major):
 class TreeAttention:
     """Explicit ancestor mask, with optional read-only K/V from the causal AR pass."""
 
-    def __init__(self, segments, *, write_target=False, capture_ar=False, ar_cache=None):
+    def __init__(self, segments, *, write_target=False, capture_ar=False, ar_cache=None, context_kv=None):
         self.segments = segments
         self.write_target = write_target
         self.capture_ar = capture_ar
         self.ar_cache = ar_cache or {}
+        self.context_kv = context_kv
         self.saved = {}
         self.target_layers = {}
 
@@ -56,9 +57,13 @@ class TreeAttention:
             start, end = seg.start, seg.end
             size = key_cache.shape[1]
             n = seg.context
-            blocks = metadata.block_tables[seg.request, : (n + size - 1) // size].long()
-            keys = [key_cache.index_select(0, blocks).flatten(0, 1)[:n]]
-            values = [value_cache.index_select(0, blocks).flatten(0, 1)[:n]]
+            if self.context_kv is None:
+                blocks = metadata.block_tables[seg.request, : (n + size - 1) // size].long()
+                prefix_k = key_cache.index_select(0, blocks).flatten(0, 1)[:n]
+                prefix_v = value_cache.index_select(0, blocks).flatten(0, 1)[:n]
+            else:
+                prefix_k, prefix_v = self.context_kv[name]
+            keys, values = [prefix_k], [prefix_v]
             if seg.cached_rows:
                 ar_k, ar_v = self.ar_cache[name]
                 keys.append(ar_k[seg.cached_rows])

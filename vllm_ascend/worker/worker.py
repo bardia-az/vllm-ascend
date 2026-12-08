@@ -505,7 +505,11 @@ class NPUWorker(WorkerBase):
         register_ascend_fla_customop()
         # Initialize workspace manager
         num_ubatches = 1
-        init_workspace_manager(self.device, num_ubatches)
+        tree = getattr(self.vllm_config.speculative_config, "dflex_tree", None)
+        if tree is not None and tree.mode == "ssd":
+            init_workspace_manager(self.device, num_ubatches, num_lanes=2)
+        else:
+            init_workspace_manager(self.device, num_ubatches)
         # Init ModelRunner here, so that we have access to self.device.
         if self.use_v2_model_runner:
             logger.warning("npu model runner v2 is in developing, some features doesn't work for now.")
