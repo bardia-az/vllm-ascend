@@ -101,6 +101,16 @@ class TreeAttention:
 
     def commit(self, dest, source):
         """Move accepted rows, gathering each source before writing any destination in that cache."""
+        if not self.target_layers or not source.numel():
+            return
+        if dest.device.type == "npu":
+            from vllm_ascend.ops.triton.dflex_tree_commit import try_commit_tree_kv
+
+            if try_commit_tree_kv(self.target_layers.values(), dest, source):
+                return
+        self._commit_eager(dest, source)
+
+    def _commit_eager(self, dest, source):
         rows = torch.stack((source, dest))
         slot_pairs = {}
         page_indices = {}
