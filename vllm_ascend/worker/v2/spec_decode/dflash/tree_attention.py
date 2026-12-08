@@ -100,9 +100,27 @@ class TreeAttention:
         return output
 
     def commit(self, dest, source):
-        """Gather first so overlapping copies of a winning path are safe."""
+        """Move accepted rows, gathering each source before writing any destination in that cache."""
+        rows = torch.stack((source, dest))
+        slot_pairs = {}
+        page_indices = {}
         for key, value, slots in self.target_layers.values():
-            src, dst = slots[source].long(), slots[dest].long()
-            size = key.shape[1]
+            # Layers in the same attention group can have distinct views of
+            # the same slot mapping. Separate mappings (or strides) stay independent.
+            mapping = (slots.data_ptr(), slots.stride(0), slots.dtype)
+            if mapping not in slot_pairs:
+                slot_pairs[mapping] = slots[rows].long().unbind()
+            src, dst = slot_pairs[mapping]
             for cache in (key, value):
-                cache[dst // size, dst % size] = cache[src // size, src % size]
+                if cache.is_contiguous():
+                    tokens = cache.view(-1, *cache.shape[2:])
+                    tokens.index_copy_(0, dst, tokens.index_select(0, src))
+                else:
+                    # A head-major page has strided tokens. Flattening it
+                    # would copy the entire cache and discard the write.
+                    size = cache.shape[1]
+                    layout = (mapping, size)
+                    if layout not in page_indices:
+                        page_indices[layout] = (src // size, src % size, dst // size, dst % size)
+                    sp, so, dp, do = page_indices[layout]
+                    cache[dp, do] = cache[sp, so]

@@ -354,15 +354,17 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                 # and no persistent KV entry are needed after a terminal token.
                 path.pop()
             length = len(path)
-            src = [start + j for j in path]
-            dst = list(range(start, start + length))
-            dest.extend(dst)
-            source.extend(src)
-            # Present the valid path to the ordinary greedy rejection sampler.
-            # Its existing stop, bonus, output-logprob and accounting rules apply.
-            logits[offset : offset + length] = logits[[offset + j for j in path]]
-            batch.input_ids[start : start + length] = batch.input_ids[src]
-            batch.positions[start : start + length] = batch.positions[src]
+            # Parents precede children in packed storage. Once a path skips a
+            # sibling, only the suffix from that point needs to move.
+            first = next((i for i, node in enumerate(path) if node != i), length)
+            if first < length:
+                moved = path[first:]
+                src = [start + j for j in moved]
+                dest.extend(range(start + first, start + length))
+                source.extend(src)
+                logits[offset + first : offset + length] = logits[[offset + j for j in moved]]
+                batch.input_ids[start + first : start + length] = batch.input_ids[src]
+                batch.positions[start + first : start + length] = batch.positions[src]
             if length < count:
                 # The next slot represents a missing child. Force a mismatch
                 # with this parent's actual argmax, even when a sibling has it.
@@ -377,8 +379,9 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                     count,
                     original_gain,
                 )
-        self.gather = (torch.tensor(dest, device=self.device), torch.tensor(source, device=self.device))
-        self.target_attention.commit(*self.gather)
+        if source:
+            self.gather = (torch.tensor(dest, device=self.device), torch.tensor(source, device=self.device))
+            self.target_attention.commit(*self.gather)
         if self.policy.log_rounds:
             torch.npu.synchronize()
             logger.info("DFlex stage=verify ms=%.3f", (time.perf_counter() - self.verify_start) * 1000)
