@@ -2,6 +2,7 @@
 """Revealed-prefix DFlex for the single-device eager V2 runner."""
 
 import copy
+import json
 import time
 from contextlib import contextmanager, nullcontext
 
@@ -52,6 +53,25 @@ def eligible(params):
     )
 
 
+class TreeVerificationProfile:
+    """One eager batch, from completed target forward through feature compaction."""
+
+    def __init__(self):
+        self.rounds = []
+        self.stage_ms = {}
+
+    def start(self):
+        torch.npu.synchronize()
+        self.last = time.perf_counter()
+
+    def mark(self, name, *, device=True):
+        if device:
+            torch.npu.synchronize()
+        now = time.perf_counter()
+        self.stage_ms[name] = self.stage_ms.get(name, 0.0) + (now - self.last) * 1000
+        self.last = now
+
+
 class DFlexTreeSpeculator(AscendDFlashSpeculator):
     def __init__(self, config, device):
         super().__init__(config, device)
@@ -84,6 +104,7 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
         self.active = []
         self.gather = None
         self.target_attention = None
+        self.tree_profile = None
 
     def set_attn(self, *args, **kwargs):
         super().set_attn(*args, **kwargs)
@@ -308,6 +329,7 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
         self.active = []
         self.gather = None
         self.target_attention = None
+        self.tree_profile = None
         if not batch.num_draft_tokens:
             return
         segments = []
@@ -327,6 +349,8 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
             segments.append(seg)
         update_cos_sin(batch.positions)
         self.target_attention = TreeAttention(segments, write_target=True)
+        if self.active and self.policy.profile_tree_rounds:
+            self.tree_profile = TreeVerificationProfile()
         for meta in metadata.values():
             meta.dflex_tree = self.target_attention
         if self.policy.log_rounds:
@@ -337,7 +361,13 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
     def select_target_path(self, batch, logits):
         if not self.active:
             return
-        winners = logits.argmax(-1).tolist()
+        profile = self.tree_profile
+        predictions_device = logits.argmax(-1)
+        if profile:
+            profile.mark("target_argmax")
+        winners = predictions_device.tolist()
+        if profile:
+            profile.mark("predictions_to_host", device=False)
         dest, source = [], []
         for idx, start, count, tree in self.active:
             offset = int(batch.cu_num_logits_np[idx])
@@ -362,31 +392,59 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                 src = [start + j for j in moved]
                 dest.extend(range(start + first, start + length))
                 source.extend(src)
+            if profile:
+                profile.mark("cpu_path_and_indices", device=False)
+            if first < length:
                 logits[offset + first : offset + length] = logits[[offset + j for j in moved]]
+                if profile:
+                    profile.mark("logits_reorder")
                 batch.input_ids[start + first : start + length] = batch.input_ids[src]
+                if profile:
+                    profile.mark("input_ids_reorder")
                 batch.positions[start + first : start + length] = batch.positions[src]
+                if profile:
+                    profile.mark("positions_reorder")
             if length < count:
                 # The next slot represents a missing child. Force a mismatch
                 # with this parent's actual argmax, even when a sibling has it.
                 batch.input_ids[start + length] = (prediction[path[-1]] + 1) % logits.shape[-1]
+                if profile:
+                    profile.mark("rejection_sentinel")
+            if profile:
+                profile.rounds.append(dict(
+                    request=batch.req_ids[idx], committed_rows=length, moved_rows=length - first,
+                ))
             if self.policy.log_rounds:
                 logger.info(
-                    "DFlex request=%s scheduled_nodes=%d accepted=%d committed=%d target_rows=%d original_gain=%d",
+                    "DFlex request=%s scheduled_nodes=%d accepted=%d committed=%d target_rows=%d "
+                    "original_gain=%d moved_rows=%d",
                     batch.req_ids[idx],
                     count - 1,
                     length - 1,
                     length,
                     count,
                     original_gain,
+                    length - first,
                 )
+            if profile:
+                profile.mark("round_bookkeeping", device=False)
         if source:
             self.gather = (torch.tensor(dest, device=self.device), torch.tensor(source, device=self.device))
+            if profile:
+                profile.mark("move_indices_to_device")
             self.target_attention.commit(*self.gather)
+            if profile:
+                profile.mark("kv_commit")
         if self.policy.log_rounds:
             torch.npu.synchronize()
             logger.info("DFlex stage=verify ms=%.3f", (time.perf_counter() - self.verify_start) * 1000)
+            if profile:
+                profile.mark("verify_logging", device=False)
 
     def compact_features(self, hidden, aux):
+        profile = self.tree_profile
+        if profile:
+            profile.mark("sampler_return")
         if self.gather is not None:
             dest, source = self.gather
             seen = set()
@@ -395,6 +453,11 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                     continue
                 seen.add(h.data_ptr())
                 h[dest] = h[source]
+            if profile:
+                profile.mark("feature_compaction")
+        if profile:
+            logger.info("DFlex tree profile %s", json.dumps({"rounds": profile.rounds, "stage_ms": profile.stage_ms}))
+        self.tree_profile = None
         self.gather = None
         self.active = []
         self.target_attention = None
