@@ -555,6 +555,8 @@ class NPUModelRunner(GPUModelRunner):
                 fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
 
     def shutdown(self) -> None:
+        if (shutdown_pipeline := getattr(getattr(self, "speculator", None), "shutdown_pipeline", None)):
+            shutdown_pipeline()
         # Drop C8 packet views before the parent collects tensors and
         # empties the allocator cache.
         entries = getattr(self, "_c8_mxfp_v_scale_caches", None)
@@ -608,6 +610,9 @@ class NPUModelRunner(GPUModelRunner):
         valid_dummy_state_slots: bool = False,
     ):
         self._cpp_execution_time_ms = None
+        if scheduler_output.new_block_ids_to_zero or scheduler_output.kv_cache_block_copies:
+            if (fence := getattr(self.speculator, "fence_cache_access", None)):
+                fence()
         profiling_config = self.ascend_config.scheduler_config.profiling_chunk_config
         execution_start_time = _start_profiling_chunk_timing(
             profiling_config,

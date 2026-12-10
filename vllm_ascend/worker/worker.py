@@ -507,7 +507,8 @@ class NPUWorker(WorkerBase):
         num_ubatches = 1
         tree = getattr(self.vllm_config.speculative_config, "dflex_tree", None)
         if tree is not None and tree.mode == "ssd":
-            init_workspace_manager(self.device, num_ubatches, num_lanes=2)
+            # Target/blind fallback, successor refill, and committed KV updates.
+            init_workspace_manager(self.device, num_ubatches, num_lanes=3)
         else:
             init_workspace_manager(self.device, num_ubatches)
         # Init ModelRunner here, so that we have access to self.device.

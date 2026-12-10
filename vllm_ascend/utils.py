@@ -64,7 +64,6 @@ ACL_FORMAT_FRACTAL_NZ = 29
 
 _CUSTOM_OP_ENABLED = None
 _DEVICE_PRINT_OP_REGISTERED = False
-_CURRENT_STREAM = None
 _GLOBAL_STREAM = None
 _SHARED_EXPERTS_CALCULATION_STREAM = None
 _CP_CHUNKEDPREFILL_COMM_STREAM = None
@@ -625,20 +624,7 @@ def find_hccl_library() -> str:
 
 
 def current_stream() -> torch.npu.Stream:
-    """
-    replace `torch.npu.current_stream()` with `vllm.utils.current_stream()`.
-    it turns out that `torch.npu.current_stream()` is quite expensive,
-    as it will construct a new stream object at each call.
-    here we patch `torch.npu.set_stream` to keep track of the current stream
-    directly, so that we can avoid calling `torch.npu.current_stream()`.
-
-    """
-    global _CURRENT_STREAM
-    if _CURRENT_STREAM is None:
-        # when this function is called before any stream is set,
-        # we return the default stream.
-        _CURRENT_STREAM = torch.npu.current_stream()
-    return _CURRENT_STREAM
+    return torch.npu.current_stream()
 
 
 def global_stream() -> torch.npu.Stream:
