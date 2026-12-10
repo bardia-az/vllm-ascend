@@ -204,7 +204,6 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         length = self.successor_length
         steps = torch.arange(len(plan.ids), device=self.device)
         offsets = torch.arange(length, device=self.device)
-        causal = offsets[None, :] <= offsets[:, None]
         # Split only if the configured fan-out exceeds the worker's token budget.
         prefix_rows = len(steps) if plan.ar_cache is None else 0
         per_pass = (self.max_num_tokens - prefix_rows) // length
@@ -219,21 +218,21 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
             # Past-limit padding is discarded at lookup. Keep its RoPE lookup in bounds.
             positions = positions.clamp_max(self.max_model_len - 1)
             ids, pos = query.flatten(), positions.flatten()
-            if prefix_rows:
-                # Real rows are shared by every branch; mask rows see only their
-                # retained prefix and previous masks of the same branch.
-                ids = torch.cat((plan.ids, ids))
-                pos = torch.cat((chain.position + steps, pos))
-                visible = torch.zeros((len(ids), len(ids)), device=self.device, dtype=torch.bool)
-                visible[:prefix_rows, :prefix_rows] = steps[:, None] >= steps
-                for i, cut in enumerate(boundaries.unbind()):
-                    lower = prefix_rows + i * length
-                    rows = slice(lower, lower + length)
-                    visible[rows, :prefix_rows] = steps <= cut
-                    visible[rows, rows] = causal
-                segments = [TreeSegment(0, 0, len(ids), chain.position, visible)]
+            if self.policy.pack_ssd_refill or prefix_rows:
+                rows = torch.arange(len(ids), device=self.device)
+                branch = rows // length
+                prefix_visible = steps[None, :] <= boundaries[branch, None]
+                same_branch = branch[:, None] == branch[None, :]
+                visible = torch.cat((prefix_visible, same_branch & (rows[None, :] <= rows[:, None])), dim=1)
+                if prefix_rows:
+                    ids = torch.cat((plan.ids, ids))
+                    pos = torch.cat((chain.position + steps, pos))
+                    prefix_mask = torch.nn.functional.pad(steps[:, None] >= steps[None, :], (0, len(rows)))
+                    visible = torch.cat((prefix_mask, visible))
+                segments = [TreeSegment(0, 0, len(ids), chain.position, visible, [] if prefix_rows else slice(None))]
             else:
                 segments = []
+                causal = offsets[None, :] <= offsets[:, None]
                 for i, cut in enumerate(boundaries.unbind()):
                     visible = torch.cat(((steps <= cut).expand(length, -1), causal), dim=1)
                     segments.append(TreeSegment(0, i * length, (i + 1) * length, chain.position, visible, slice(None)))
