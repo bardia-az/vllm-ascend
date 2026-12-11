@@ -97,8 +97,11 @@ class TreeAttention:
             keys.append(key[start:end])
             values.append(value[start:end])
             if self.block_tables is not None:
+                block_table = self.block_tables[name]
+                if isinstance(block_table, tuple):
+                    block_table = block_table[seg.request]
                 output[start:end].copy_(attend_paged_branch(
-                    impl, query[start:end], *kv_cache, self.block_tables[name], n, keys, values, seg.visible,
+                    impl, query[start:end], *kv_cache, block_table, n, keys, values, seg.visible,
                 ))
                 continue
             blocks = metadata.block_tables[seg.request, : (n + size - 1) // size].long()

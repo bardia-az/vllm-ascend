@@ -81,7 +81,7 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
             raise ValueError("DFlex trees require eager execution and a causal revealed-prefix checkpoint")
         parallel = config.parallel_config
         if max(parallel.world_size, parallel.data_parallel_size, parallel.prefill_context_parallel_size) != 1:
-            raise ValueError("DFlex trees currently require a single device")
+            raise ValueError("DFlex trees require a single-rank target")
         if config.model_config.hf_config.model_type != "qwen3" or config.lora_config or config.kv_transfer_config:
             raise ValueError("DFlex trees support local text-only Qwen3 serving without adapters")
         if config.watermark_config or config.model_config.logits_processors:
@@ -161,16 +161,18 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
         ids = torch.as_tensor(ids, device=device, dtype=torch.int32)
         # No draft query writes to persistent pages. The scratch K/V stays with
         # this forward, separate from the committed context precomputed by DFlash.
-        metadata = {}
-        for name in self.draft_attn_layer_names:
-            meta = copy.copy(base_metadata[name])
-            meta.dflex_tree = attention
-            meta.num_actual_tokens = len(ids)
-            metadata[name] = meta
+        metadata = None
+        if base_metadata is not None:
+            metadata = {}
+            for name in self.draft_attn_layer_names:
+                meta = copy.copy(base_metadata[name])
+                meta.dflex_tree = attention
+                meta.num_actual_tokens = len(ids)
+                metadata[name] = meta
         if private_rope:
             from vllm_ascend.ops.rotary_embedding import private_cos_sin
 
-            rope = private_cos_sin(positions)
+            rope = private_cos_sin(positions, getattr(self, "private_rope_cache", None))
         else:
             update_cos_sin(positions)
             rope = nullcontext()

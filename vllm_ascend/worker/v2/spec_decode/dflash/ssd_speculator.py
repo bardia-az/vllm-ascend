@@ -160,11 +160,12 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
             self.verifying_handoff = None
 
     def _submit(self, fn, *args):
-        producer = self._event()
+        producer = self._submission_event()
 
         def run():
             with torch.inference_mode(), torch.npu.device(self.device), torch.npu.stream(self.side):
-                self.side.wait_event(producer)
+                if producer is not None:
+                    self.side.wait_event(producer)
                 with isolated_forward_context(), use_workspace_lane(1):
                     return fn(*args)
 
@@ -173,6 +174,9 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         future = self.executor.submit(run)
         self.submissions.append(future)
         return future
+
+    def _submission_event(self):
+        return self._event()
 
     @staticmethod
     def _event():
@@ -313,13 +317,19 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         return CandidateBatch(tokens, probs, event, deltas)
 
     def _build_candidates(self, chain, ids, metadata, block_tables, deadline, trace):
+        if not self._wait_for_refill_slot(deadline):
+            return None
+        return self._score_and_refill(chain, ids, metadata, block_tables, deadline, trace)
+
+    def _wait_for_refill_slot(self, deadline):
         # Bound queued device work to one refill. Only the submission thread
         # waits here. A queued round that already missed lookup can be dropped.
         if deadline.is_set():
-            return None
+            return False
         self.side.synchronize()
-        if deadline.is_set():
-            return None
+        return not deadline.is_set()
+
+    def _score_and_refill(self, chain, ids, metadata, block_tables, deadline, trace):
         plan = self._score(chain, ids, block_tables, metadata, trace)
         if deadline.is_set():
             return None
@@ -362,35 +372,40 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
             start, end = map(int, batch.query_start_loc_np[i : i + 2])
             if end - start != width + 1:
                 raise RuntimeError("SSD target inputs must contain one anchor followed by the scheduled chain")
-            ids = batch.input_ids[start:end].to(dtype=torch.long, copy=True)
-            ids.record_stream(self.side)
-            tables = {}
-            for gid in set(self.layer_groups.values()):
-                table = self.block_tables.input_block_tables[gid][i]
-                size = self.block_tables.kernel_block_sizes[gid]
-                # The runner reuses its input block tables on the next step.
-                # Retain only the page indices, once per KV cache group.
-                tables[gid] = table[:(chain.position + size - 1) // size].clone().unsqueeze(0)
-                tables[gid].record_stream(self.side)
-            block_tables = {name: tables[gid] for name, gid in self.layer_groups.items()}
             deadline = self.deadlines[req] = Event()
-            candidates = self._submit(self._build_candidates, chain, ids, self._blind_metadata,
-                                      block_tables, deadline, self.trace)
+            candidates = self._submit_successors(batch, i, chain, start, end, deadline)
             if self.trace:
                 self.trace.submissions.append(candidates)
             self.inflight[req] = chain, candidates
         self.handoff_profile = None
 
+    def _submit_successors(self, batch, index, chain, start, end, deadline):
+        ids = batch.input_ids[start:end].to(dtype=torch.long, copy=True)
+        ids.record_stream(self.side)
+        tables = {}
+        for gid in set(self.layer_groups.values()):
+            table = self.block_tables.input_block_tables[gid][index]
+            size = self.block_tables.kernel_block_sizes[gid]
+            # The runner reuses its input block tables on the next step.
+            tables[gid] = table[:(chain.position + size - 1) // size].clone().unsqueeze(0)
+            tables[gid].record_stream(self.side)
+        block_tables = {name: tables[gid] for name, gid in self.layer_groups.items()}
+        return self._submit(self._build_candidates, chain, ids, self._blind_metadata,
+                            block_tables, deadline, self.trace)
+
     def select_target_path(self, batch, logits):
         self.profile_mark("logits_end")
 
-    def observe_ssd_verification(self, batch, sampled, num_sampled):
+    def observe_ssd_verification(self, batch, sampled, num_sampled, num_rejected=None):
         if not self.inflight:
             return
         self.profile_mark("verify_end")
         # Read the actual sampler output, including correction/bonus. This also
         # establishes that verification completed before probing draft readiness.
         rows = torch.cat((num_sampled[:, None], sampled), dim=1).tolist()
+        self._match_ssd_verification(batch, rows)
+
+    def _match_ssd_verification(self, batch, rows):
         for req, (count, *tokens) in zip(batch.req_ids, rows, strict=True):
             deadline = self.deadlines.pop(req, None)
             if deadline is not None:

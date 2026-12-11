@@ -106,6 +106,7 @@ from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
+    allocate_kv_cache_main,
     build_attn_state,
     skip_ring_state_update,
 )
@@ -121,6 +122,7 @@ from vllm_ascend.worker.v2.pp_transport import (
     use_legacy_spec_pp,
 )
 from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.dflash.split_ssd_speculator import SplitDFlexSSDSpeculator
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
@@ -403,20 +405,64 @@ class NPUModelRunner(GPUModelRunner):
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
+        split = self.speculator if isinstance(self.speculator, SplitDFlexSSDSpeculator) else None
         self.kv_block_zeroer = AscendV2KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in self.attn_groups for g in groups),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
+            runner_only_attn_layers=split.draft_attn_layer_names if split is not None else None,
             cache_dtype=self.cache_config.cache_dtype,
         )
+        if split is not None:
+            with torch.npu.device(split.device), torch.npu.stream(split.side):
+                split.cache_zeroer = AscendV2KVBlockZeroer(
+                    split.device,
+                    attn_groups_iter=(g for groups in split.attn_groups for g in groups),
+                    kernel_block_sizes=self.kernel_block_sizes,
+                    static_forward_context=self.compilation_config.static_forward_context,
+                    num_blocks=self.kv_cache_config.num_blocks,
+                    cache_dtype=self.cache_config.cache_dtype,
+                )
         if is_c8_mxfp_kv_quant(self.vllm_config):
             # The zeroer skips the static V scales (4th tuple component); the
             # wrapper restores them on pages reassigned from Mamba.
             self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
                 self.kv_block_zeroer, self._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache
             )
+
+    def allocate_kv_cache(self, allocation_context: AbstractContextManager | None) -> dict[str, Any]:
+        split = self.speculator
+        if not isinstance(split, SplitDFlexSSDSpeculator):
+            return super().allocate_kv_cache(allocation_context)
+        from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+
+        with allocation_context or nullcontext():
+            caches = allocate_kv_cache_main(
+                self.kv_cache_config,
+                self.device,
+                self.cache_config.get_resolved_kv_cache_layout(),
+                self.kernel_block_sizes,
+                layer_devices=dict.fromkeys(split.draft_attn_layer_names, split.device),
+            )
+        for name in split.draft_attn_layer_names:
+            key, value = caches[name]
+            if key.device != split.device or value.device != split.device:
+                raise RuntimeError(
+                    f"DFlex SSD expected KV for {name} on {split.device}, got {key.device} and {value.device}"
+                )
+        bind_kv_cache_to_layers(
+            caches, self.compilation_config.static_forward_context,
+            kv_cache_groups=self.kv_cache_config.kv_cache_groups,
+        )
+        split.side.wait_stream(torch.npu.current_stream(split.device))
+        return caches
+
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        super().update_requests(scheduler_output)
+        if isinstance(self.speculator, SplitDFlexSSDSpeculator):
+            self.speculator.update_draft_pages(scheduler_output)
 
     def initialize_kv_cache(
         self,
@@ -429,6 +475,8 @@ class NPUModelRunner(GPUModelRunner):
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
         sparse_cfg = self.ascend_config.sparse_kv_offload_config
+        if isinstance(self.speculator, SplitDFlexSSDSpeculator) and sparse_cfg.enabled:
+            raise ValueError("Two-card DFlex SSD requires device-resident KV caches")
         configure_dspark_kv_transfer(
             self.vllm_config, self.speculator, kv_cache_config, is_last_pp_rank=self.is_last_pp_rank
         )

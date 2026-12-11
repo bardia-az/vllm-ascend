@@ -202,12 +202,14 @@ def get_cos_and_sin_slice():
 
 
 @contextmanager
-def private_cos_sin(positions):
+def private_cos_sin(positions, cos_sin_cache=None):
     """Eager side-stream forward. Leave the target's backing buffers untouched."""
-    if _cos_sin_cache is None or _cos is None:
+    if cos_sin_cache is None and _cos is not None:
+        cos_sin_cache = _cos_sin_cache
+    if cos_sin_cache is None:
         yield
         return
-    pair = _cos_sin_cache.index_select(0, positions).view(len(positions), 2, -1)
+    pair = cos_sin_cache.index_select(0, positions).view(len(positions), 2, -1)
     cos, sin = pair.repeat(1, 1, 2).unbind(1)
     token = _private_slices.set((
         cos.reshape(1, len(positions), 1, -1).contiguous(),

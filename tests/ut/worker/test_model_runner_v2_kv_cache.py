@@ -26,6 +26,8 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
     runner.max_model_len = 128
     runner.cache_config.kv_sharing_fast_prefill = False
     runner.jit_warmup_registry.activate.side_effect = nullcontext
+    runner.allocate_kv_cache.return_value = caches
+    allocation_context = nullcontext()
     config = KVCacheConfig(num_blocks=3, kv_cache_tensors=[], kv_cache_groups=[])
     registration_order = []
     runner._register_sparse_kv_caches.side_effect = lambda _: registration_order.append("offload")
@@ -43,11 +45,13 @@ def test_initialize_preserves_connector_containers_and_flattens_runner_cache(is_
         patch.object(upstream, "has_compiled_submodule", return_value=False),
         patch.object(upstream, "ModelCudaGraphManager"),
         patch.object(upstream, "check_attention_cp_compatibility"),
-        patch.object(upstream, "init_kv_cache", return_value=caches),
         patch.object(upstream, "get_kv_connector", side_effect=register_connector) as connector,
     ):
-        upstream.GPUModelRunner.initialize_kv_cache(runner, config, is_profiling=is_profiling)
+        upstream.GPUModelRunner.initialize_kv_cache(
+            runner, config, is_profiling=is_profiling, kv_cache_allocation_context=allocation_context
+        )
 
+    runner.allocate_kv_cache.assert_called_once_with(allocation_context)
     assert [id(tensor) for tensor in runner.kv_caches] == [id(tensor) for tensor in (k, v, conv, ssm, single)]
     runner._register_sparse_kv_caches.assert_called_once_with(caches)
     if is_profiling:

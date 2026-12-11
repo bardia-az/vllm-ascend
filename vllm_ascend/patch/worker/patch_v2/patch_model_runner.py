@@ -183,15 +183,7 @@ def initialize_kv_cache(
 
     # Capture warmup providers that depend on allocated KV-cache strides.
     with self.jit_warmup_registry.activate():
-        kv_caches_dict = upstream.init_kv_cache(
-            self.compilation_config.static_forward_context,
-            self.kv_cache_config,
-            self.device,
-            self.kernel_block_sizes,
-            self.vllm_config,
-            kv_cache_allocation_context=kv_cache_allocation_context,
-            block_tables=self.block_tables,
-        )
+        kv_caches_dict = self.allocate_kv_cache(kv_cache_allocation_context)
     register_sparse_kv_caches = getattr(self, "_register_sparse_kv_caches", None)
     if register_sparse_kv_caches is not None:
         register_sparse_kv_caches(kv_caches_dict)
