@@ -31,15 +31,47 @@ def page_view(cache, head_major):
     return cache.transpose(1, 2) if head_major else cache
 
 
+def attend_paged_branch(impl, query, key_cache, value_cache, block_table, length, keys, values, visible):
+    """Merge attention over committed pages and over the visible private branch rows."""
+    q = query.contiguous()
+    key = torch.cat(keys) if len(keys) > 1 else keys[0].contiguous()
+    value = torch.cat(values) if len(values) > 1 else values[0].contiguous()
+    if visible is None:
+        mask = torch.ones((len(q), len(key)), dtype=torch.bool, device=q.device).triu(1)
+    else:
+        mask = ~visible
+
+    # Fixed-shape fusion attention supports the arbitrary tree mask. Its
+    # max/sum statistics give the normalization mass of the private rows.
+    branch, maxima, sums, *_ = torch.ops.npu.npu_fusion_attention(
+        q.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0), impl.num_heads, "BSND",
+        atten_mask=mask, scale=impl.scale, keep_prob=1.0,
+    )
+    branch = branch.squeeze(0)
+    if not length:
+        return branch
+
+    k_pages, v_pages, page_size = impl._get_kv_cache_view(key_cache, value_cache)
+    prefix, prefix_lse = torch.ops.npu.npu_fused_infer_attention_score(
+        q, k_pages, v_pages, block_table=block_table, block_size=page_size, input_layout="TND",
+        actual_seq_lengths=[len(q)], actual_seq_lengths_kv=[length], num_heads=impl.num_heads,
+        num_key_value_heads=impl.num_kv_heads, scale=impl.scale, sparse_mode=0, softmax_lse_flag=True,
+    )
+    # BSND statistics have shape [batch, heads, rows, 8] with repeated lanes.
+    branch_lse = (maxima[0, :, :, :1] + sums[0, :, :, :1].log()).transpose(0, 1)
+    weight = torch.sigmoid(branch_lse - prefix_lse)
+    return torch.lerp(prefix.to(weight.dtype), branch.to(weight.dtype), weight).to(q.dtype)
+
+
 class TreeAttention:
     """Explicit ancestor mask, with optional read-only K/V from the causal AR pass."""
 
-    def __init__(self, segments, *, write_target=False, capture_ar=False, ar_cache=None, context_kv=None):
+    def __init__(self, segments, *, write_target=False, capture_ar=False, ar_cache=None, block_tables=None):
         self.segments = segments
         self.write_target = write_target
         self.capture_ar = capture_ar
         self.ar_cache = ar_cache or {}
-        self.context_kv = context_kv
+        self.block_tables = block_tables
         self.saved = {}
         self.target_layers = {}
 
@@ -57,19 +89,21 @@ class TreeAttention:
             start, end = seg.start, seg.end
             size = key_cache.shape[1]
             n = seg.context
-            if self.context_kv is None:
-                blocks = metadata.block_tables[seg.request, : (n + size - 1) // size].long()
-                prefix_k = key_cache.index_select(0, blocks).flatten(0, 1)[:n]
-                prefix_v = value_cache.index_select(0, blocks).flatten(0, 1)[:n]
-            else:
-                prefix_k, prefix_v = self.context_kv[name]
-            keys, values = [prefix_k], [prefix_v]
+            keys, values = [], []
             if seg.cached_rows:
                 ar_k, ar_v = self.ar_cache[name]
                 keys.append(ar_k[seg.cached_rows])
                 values.append(ar_v[seg.cached_rows])
             keys.append(key[start:end])
             values.append(value[start:end])
+            if self.block_tables is not None:
+                output[start:end].copy_(attend_paged_branch(
+                    impl, query[start:end], *kv_cache, self.block_tables[name], n, keys, values, seg.visible,
+                ))
+                continue
+            blocks = metadata.block_tables[seg.request, : (n + size - 1) // size].long()
+            keys.insert(0, key_cache.index_select(0, blocks).flatten(0, 1)[:n])
+            values.insert(0, value_cache.index_select(0, blocks).flatten(0, 1)[:n])
             k = torch.cat(keys).transpose(0, 1)
             v = torch.cat(values).transpose(0, 1)
             q = query[start:end].transpose(0, 1)

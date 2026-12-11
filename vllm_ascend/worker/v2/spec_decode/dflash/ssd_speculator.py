@@ -11,17 +11,15 @@ from dataclasses import dataclass, field
 from threading import Event
 
 import torch
-from vllm.config import get_layers_from_vllm_config
 from vllm.forward_context import isolated_forward_context
 from vllm.logger import logger
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.spec_decode.dflex_ssd import Successor, match_successor
 from vllm.v1.spec_decode.dflex_tree import rank_event_tensor, rejection_log_odds, truncate_at_stop
 from vllm.v1.worker.workspace import use_workspace_lane
 
 from .speculator import AscendDFlashSpeculator
-from .tree_attention import TreeAttention, TreeSegment, page_view
+from .tree_attention import TreeAttention, TreeSegment
 from .tree_speculator import DFlexTreeSpeculator
 
 
@@ -39,7 +37,7 @@ class RefillPlan:
     first: torch.Tensor | None
     ids: torch.Tensor
     ar_cache: dict | None
-    context: dict
+    block_tables: dict
 
 
 @dataclass
@@ -138,12 +136,9 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         super().__init__(config, device)
         self.side = torch.npu.Stream(device=device)
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dflex-ssd")
-        # A late refill uses private K/V. Cache maintenance for the blind
-        # fallback must be able to proceed while that refill is still running.
-        self.cache_stream = torch.npu.Stream(device=device)
-        self.cache_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dflex-kv")
+        # Order reads of live draft pages and incremental KV appends on one
+        # stream. Target verification is submitted independently by the runner.
         self.submissions = deque()
-        self.cache_access = None
         self.pending_update = None
         self.deadlines = {}
         self.inflight = {}
@@ -164,18 +159,18 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
             self.verifying_handoff.mark("next_target_start")
             self.verifying_handoff = None
 
-    def _submit(self, executor, stream, lane, fn, *args):
+    def _submit(self, fn, *args):
         producer = self._event()
 
         def run():
-            with torch.inference_mode(), torch.npu.device(self.device), torch.npu.stream(stream):
-                stream.wait_event(producer)
-                with isolated_forward_context(), use_workspace_lane(lane):
+            with torch.inference_mode(), torch.npu.device(self.device), torch.npu.stream(self.side):
+                self.side.wait_event(producer)
+                with isolated_forward_context(), use_workspace_lane(1):
                     return fn(*args)
 
         while self.submissions and self.submissions[0].done():
             self.submissions.popleft().result()
-        future = executor.submit(run)
+        future = self.executor.submit(run)
         self.submissions.append(future)
         return future
 
@@ -186,13 +181,13 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         return event
 
     def fence_cache_access(self):
-        # All accesses to persistent draft pages outside the runner go through
-        # one FIFO stream. Waiting for its last operation also covers prior requests.
+        # The executor can still be submitting kernels even after lookup has
+        # discarded a late result. Record the stream dependency after submission.
         self._submit_context_update()
-        if self.cache_access is not None:
-            event, _ = self.cache_access.result()
-            torch.npu.current_stream().wait_event(event)
-            self.cache_access = None
+        if self.submissions:
+            while self.submissions:
+                self.submissions.popleft().result()
+            torch.npu.current_stream().wait_stream(self.side)
 
     def shutdown_pipeline(self):
         for deadline in self.deadlines.values():
@@ -200,9 +195,7 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         try:
             self._submit_context_update()
         finally:
-            self.cache_executor.shutdown(wait=True)
             self.executor.shutdown(wait=True)
-            self.cache_stream.synchronize()
             self.side.synchronize()
         for future in self.submissions:
             future.result()
@@ -212,10 +205,9 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
 
     def set_attn(self, *args, **kwargs):
         super().set_attn(*args, **kwargs)
-        self.draft_layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase, self.draft_attn_layer_names)
         self.layer_groups = {
             name: gid for gid, group in enumerate(self.kv_cache_config.kv_cache_groups)
-            for name in group.layer_names if name in self.draft_layers
+            for name in group.layer_names if name in self.draft_attn_layer_names
         }
 
     def discard_request(self, req_id):
@@ -227,8 +219,8 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         deadline = self.deadlines.pop(req_id, None)
         if deadline is not None:
             deadline.set()
+        self.fence_cache_access()
         if self.handoff_profile and self.handoff_profile[0] == req_id:
-            self._submit_context_update()
             self.handoff_profile = None
         if self.policy.profile_ssd_rounds:
             keep = []
@@ -239,24 +231,7 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
                     keep.append(profile)
             self.retired_profiles = keep
 
-    def _snapshot(self, tables, length, trace):
-        # Capture only committed drafter KV on the owning stream. After verification,
-        # even a late refill can finish while the scheduler recycles physical pages.
-        context = {}
-        if trace:
-            trace.mark("snapshot_start")
-        for name, layer in self.draft_layers.items():
-            key, value = (page_view(x, layer.impl.use_bnsd_kv_cache) for x in layer.kv_cache)
-            size = key.shape[1]
-            table = tables[self.layer_groups[name]]
-            blocks = table[: (length + size - 1) // size].long()
-            pair = tuple(x.index_select(0, blocks).flatten(0, 1)[:length] for x in (key, value))
-            context[name] = pair
-        if trace:
-            trace.mark("snapshot_end")
-        return self._event(), context
-
-    def _score(self, chain, ids, context, metadata=None, trace=None):
+    def _score(self, chain, ids, block_tables, metadata=None, trace=None):
         diffusion = self.policy.scoring_method == "diffusion-prefix"
         odds = torch.tensor(chain.log_odds, device=self.device, dtype=torch.float32) if diffusion else None
         logits = ar_cache = None
@@ -264,7 +239,7 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         # rows together. Split only when even one branch exceeds the row budget.
         if not diffusion or self.policy.redraft_method == "ar-correction" or len(ids) + self.successor_length > self.max_num_tokens:
             positions = torch.arange(len(ids), device=self.device) + chain.position
-            ar = TreeAttention([TreeSegment(0, 0, len(ids), chain.position)], capture_ar=True, context_kv=context)
+            ar = TreeAttention([TreeSegment(0, 0, len(ids), chain.position)], capture_ar=True, block_tables=block_tables)
             if trace:
                 trace.mark("ar_start")
             hidden = self._draft_forward(ids, positions, ar, metadata, private_rope=True)
@@ -277,7 +252,7 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         cuts, first = score_boundaries(logits, ids[1:], self.policy, odds)
         if trace:
             trace.mark("rank_end")
-        return RefillPlan(cuts, first, ids, ar_cache, context)
+        return RefillPlan(cuts, first, ids, ar_cache, block_tables)
 
     def _refill(self, chain, plan, metadata=None, trace=None):
         if trace:
@@ -317,7 +292,7 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
                 for i, cut in enumerate(boundaries.unbind()):
                     visible = torch.cat(((steps <= cut).expand(length, -1), causal), dim=1)
                     segments.append(TreeSegment(0, i * length, (i + 1) * length, chain.position, visible, slice(None)))
-            attention = TreeAttention(segments, ar_cache=plan.ar_cache, context_kv=plan.context)
+            attention = TreeAttention(segments, ar_cache=plan.ar_cache, block_tables=plan.block_tables)
             refill = self._draft_forward(ids, pos, attention, metadata, private_rope=True)
             if prefix_rows:
                 first = self.model.compute_logits(refill[boundaries]).argmax(-1)
@@ -337,20 +312,15 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
             trace.mark("refill_end")
         return CandidateBatch(tokens, probs, event, deltas)
 
-    def _build_candidates(self, chain, ids, metadata, snapshot, deadline, trace):
+    def _build_candidates(self, chain, ids, metadata, block_tables, deadline, trace):
         # Bound queued device work to one refill. Only the submission thread
         # waits here. A queued round that already missed lookup can be dropped.
         if deadline.is_set():
             return None
-        ready, context = snapshot.result()
         self.side.synchronize()
         if deadline.is_set():
             return None
-        self.side.wait_event(ready)
-        for pair in context.values():
-            for tensor in pair:
-                tensor.record_stream(self.side)
-        plan = self._score(chain, ids, context, metadata, trace)
+        plan = self._score(chain, ids, block_tables, metadata, trace)
         if deadline.is_set():
             return None
         return self._refill(chain, plan, metadata, trace)
@@ -398,15 +368,16 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
             for gid in set(self.layer_groups.values()):
                 table = self.block_tables.input_block_tables[gid][i]
                 size = self.block_tables.kernel_block_sizes[gid]
-                tables[gid] = table[:(chain.position + size - 1) // size].clone()
-                tables[gid].record_stream(self.cache_stream)
-            self.cache_access = self._submit(self.cache_executor, self.cache_stream, 2, self._snapshot,
-                                             tables, chain.position, self.trace)
+                # The runner reuses its input block tables on the next step.
+                # Retain only the page indices, once per KV cache group.
+                tables[gid] = table[:(chain.position + size - 1) // size].clone().unsqueeze(0)
+                tables[gid].record_stream(self.side)
+            block_tables = {name: tables[gid] for name, gid in self.layer_groups.items()}
             deadline = self.deadlines[req] = Event()
-            candidates = self._submit(self.executor, self.side, 1, self._build_candidates, chain, ids,
-                                      self._blind_metadata, self.cache_access, deadline, self.trace)
+            candidates = self._submit(self._build_candidates, chain, ids, self._blind_metadata,
+                                      block_tables, deadline, self.trace)
             if self.trace:
-                self.trace.submissions.extend((self.cache_access, candidates))
+                self.trace.submissions.append(candidates)
             self.inflight[req] = chain, candidates
         self.handoff_profile = None
 
@@ -479,16 +450,14 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         self.model.precompute_and_store_context_kv(hidden, positions, slots)
         if trace:
             trace.mark("context_ready")
-        return self._event(), None
 
     def _submit_context_update(self):
         if self.pending_update is None:
             return
         features, combine, positions, slots, trace = self.pending_update
-        self.cache_access = self._submit(self.cache_executor, self.cache_stream, 2, self._store_committed,
-                                         features, combine, positions, slots, trace)
+        future = self._submit(self._store_committed, features, combine, positions, slots, trace)
         if trace:
-            trace.submissions.append(self.cache_access)
+            trace.submissions.append(future)
         self.pending_update = None
 
     def _forward_hits(self, batch, slot_mappings, last_hidden, aux_hidden):
@@ -518,7 +487,7 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
 
         def retain(tensor):
             owned = committed(tensor)
-            owned.record_stream(self.cache_stream)
+            owned.record_stream(self.side)
             return owned
 
         features = [retain(h) for h in (aux_hidden or [last_hidden])]
@@ -532,7 +501,7 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
                 # mapping can encode block zero as an ordinary token offset.
                 mapping = committed(slot_mappings[name]).int()
                 mapping.masked_fill_(mapping < self.block_tables.kernel_block_sizes[gid], -1)
-                mapping.record_stream(self.cache_stream)
+                mapping.record_stream(self.side)
                 by_group[gid] = mapping
             slots.append(by_group[gid])
         # Launch as the next target starts verification. A page copy/zero, blind
@@ -548,9 +517,8 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         if not dummy_run and all(req in self.outcomes for req in input_batch.req_ids) and input_batch.num_reqs:
             result = self._forward_hits(input_batch, slot_mappings, last_hidden_states, aux_hidden_states)
         else:
-            # The scheduler consumes a whole batch. A mixed batch needs its blind
-            # rows before it can be handed off. Only wait for persistent KV, so a
-            # late refill on private tensors can finish during this fallback.
+            # Blind preparation writes draft pages on the runner stream, even
+            # if a previous background proposal missed its publication deadline.
             self.fence_cache_access()
             result = AscendDFlashSpeculator.propose(
                 self, input_batch, attn_metadata, slot_mappings, last_hidden_states,
