@@ -57,6 +57,10 @@ def init_speculator(
                 raise ValueError("DFlex requires a draft checkpoint with sample_from_anchor=True.")
             if getattr(speculative_config, "dflex_tree", None) is not None:
                 if speculative_config.dflex_tree.mode == "ssd":
+                    if speculative_config.dflex_tree.draft_process:
+                        from .dflash.process_ssd_speculator import ProcessDFlexSSDSpeculator
+
+                        return ProcessDFlexSSDSpeculator(vllm_config, device)
                     if speculative_config.dflex_tree.draft_device_index is not None:
                         from vllm_ascend.worker.v2.spec_decode.dflash.split_ssd_speculator import (
                             SplitDFlexSSDSpeculator,

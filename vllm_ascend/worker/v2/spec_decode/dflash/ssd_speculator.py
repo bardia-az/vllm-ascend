@@ -316,6 +316,58 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
             trace.mark("refill_end")
         return CandidateBatch(tokens, probs, event, deltas)
 
+    def _upload(self, values, dtype):
+        return torch.as_tensor(values, dtype=dtype).pin_memory().to(self.device, non_blocking=True)
+
+    def _page_views(self, pages, position):
+        return {
+            gid: row[:, :self._num_kernel_pages(gid, position)]
+            for gid, row in pages.device.items()
+        }
+
+    def _num_kernel_pages(self, gid, position):
+        size = self.block_tables.kernel_block_sizes[gid]
+        return (position + size - 1) // size
+
+    def _draft_successors(self, pages, chain, deadline):
+        if not self._wait_for_refill_slot(deadline):
+            return None
+        # The scheduler's chain is already on the host. The target has no
+        # device-side tokens or block tables to copy for this forward.
+        ids = self._upload([chain.anchor, *chain.tokens], torch.long)
+        tables = self._page_views(pages, chain.position)
+        by_layer = {name: tables[gid] for name, gid in self.layer_groups.items()}
+        return self._score_and_refill(chain, ids, self._blind_metadata, by_layer, deadline, None)
+
+    def _draft_misses(self, misses):
+        width = self.num_speculative_steps
+        ids, positions, segments = [], [], []
+        views = []
+        for j, (_, anchor, position, pages, _, _) in enumerate(misses):
+            ids.extend([anchor, *([self.parallel_drafting_token_id] * (width - 1))])
+            positions.extend(min(position + k, self.max_model_len - 1) for k in range(width))
+            segments.append(TreeSegment(j, j * width, (j + 1) * width, position))
+            views.append(self._page_views(pages, position))
+        by_layer = {name: tuple(view[gid] for view in views) for name, gid in self.layer_groups.items()}
+        hidden = self._draft_forward(
+            self._upload(ids, torch.int32),
+            self._upload(positions, torch.long),
+            TreeAttention(segments, block_tables=by_layer),
+            self._blind_metadata,
+            private_rope=True,
+        )
+        logits = self.model.compute_logits(hidden)
+        predicted = logits.argmax(-1).view(-1, width)
+        if self.policy.scoring_method == "diffusion-prefix":
+            scores = rejection_log_odds(logits, predicted.flatten()).view(-1, width).tolist()
+        else:
+            scores = [None] * len(misses)
+        result = []
+        for (_, _, position, _, stop_at, stops), row, odds in zip(misses, predicted.tolist(), scores, strict=True):
+            path = truncate_at_stop(row[:stop_at - position - 1], stops)
+            result.append((path, None if odds is None else odds[:len(path)]))
+        return result
+
     def _build_candidates(self, chain, ids, metadata, block_tables, deadline, trace):
         if not self._wait_for_refill_slot(deadline):
             return None

@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Verify on the target while an owned process drafts on the same Ascend device."""
+
+from dataclasses import asdict
+
+import torch
+from vllm.v1.spec_decode.dflex_ssd import Successor
+
+from .process_ssd_ipc import DraftProcess
+from .split_ssd_speculator import SplitDFlexSSDSpeculator
+from .ssd_speculator import Chain, DFlexSSDSpeculator
+
+
+class ProcessCandidates:
+    def __init__(self, process, seq):
+        self.process = process
+        self.seq = seq
+        self.rows = None
+
+    @property
+    def ready(self):
+        return self
+
+    def query(self):
+        self.rows = self.process.result(self.seq, timeout=0)
+        if self.rows is None:
+            self.process.request("cancel", self.seq)
+            return False
+        return True
+
+    def candidates(self):
+        return [Successor(**row) for row in self.rows]
+
+
+def child_engine_args(config):
+    model = config.model_config
+    spec = config.speculative_config
+    policy = asdict(spec.dflex_tree)
+    policy.update(draft_process=False, draft_cpu_cores=None)
+    draft = dict(
+        method="dflex",
+        model=spec.model,
+        revision=spec.revision,
+        code_revision=spec.code_revision,
+        num_speculative_tokens=spec.num_speculative_tokens,
+        enforce_eager=True,
+        dflex_tree=policy,
+        kv_cache_dtype=spec.kv_cache_dtype,
+    )
+    if spec.attention_backend is not None:
+        draft["attention_backend"] = spec.attention_backend.name
+    # The auxiliary engine initializes the same draft weights, including any shared
+    # target embedding/head. Its target is idle once the worker has started.
+    return dict(
+        model=model.model,
+        revision=model.revision,
+        code_revision=model.code_revision,
+        trust_remote_code=model.trust_remote_code,
+        hf_overrides=model.hf_overrides,
+        download_dir=config.load_config.download_dir,
+        load_format=config.load_config.load_format,
+        speculative_config=draft,
+        dtype="bfloat16",
+        seed=model.seed,
+        enforce_eager=True,
+        distributed_executor_backend="uni",
+        tensor_parallel_size=1,
+        max_num_seqs=1,
+        max_model_len=model.max_model_len,
+        max_num_batched_tokens=config.scheduler_config.max_num_batched_tokens,
+        async_scheduling=False,
+        enable_prefix_caching=False,
+        generation_config="vllm",
+        block_size=config.cache_config.block_size,
+        kv_cache_dtype=config.cache_config.cache_dtype,
+        gpu_memory_utilization=config.cache_config.gpu_memory_utilization,
+        kv_cache_memory_bytes=config.cache_config.kv_cache_memory_bytes,
+        # Keep the inherited or explicitly assigned CPU mask through engine startup.
+        additional_config={**(config.additional_config or {}), "enable_cpu_binding": False},
+    )
+
+
+class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
+    observe_ssd_verification = SplitDFlexSSDSpeculator.observe_ssd_verification
+
+    def __init__(self, config, device):
+        if config.scheduler_config.max_num_seqs != 1 or config.cache_config.enable_prefix_caching:
+            raise ValueError("DFlex draft_process requires --max-num-seqs 1 and --no-enable-prefix-caching")
+        if not config.cache_config.kv_cache_memory_bytes:
+            raise ValueError("Set --kv-cache-memory-bytes to a per-engine KV budget for same-card draft_process")
+        if (
+            config.model_config.dtype != torch.bfloat16
+            or config.model_config.enable_sleep_mode
+            or config.model_config.quantization
+            or config.speculative_config.draft_model_config.quantization
+        ):
+            raise ValueError("DFlex draft_process requires unquantized BF16 weights and sleep mode disabled")
+        super().__init__(config, device)
+        self.process = None
+        self.sampled_rows = []
+
+    def set_attn(self, *args, **kwargs):
+        super().set_attn(*args, **kwargs)
+        if self.process is None:
+            index = self.device.index if self.device.index is not None else torch.npu.current_device()
+            self.process = DraftProcess(child_engine_args(self.vllm_config), index, self.policy.draft_cpu_cores)
+
+    def shutdown_pipeline(self):
+        try:
+            if self.process is not None:
+                self.process.close()
+        finally:
+            super().shutdown_pipeline()
+
+    def _submit_successors(self, batch, index, chain, start, end, deadline):
+        seq = self.process.request("score", [batch.req_ids[index], asdict(chain)])
+        return ProcessCandidates(self.process, seq)
+
+    def propose(
+        self,
+        input_batch,
+        attn_metadata,
+        slot_mappings,
+        last_hidden_states,
+        aux_hidden_states,
+        *args,
+        dummy_run=False,
+        **kwargs,
+    ):
+        if dummy_run:
+            return super().propose(
+                input_batch,
+                attn_metadata,
+                slot_mappings,
+                last_hidden_states,
+                aux_hidden_states,
+                *args,
+                dummy_run=True,
+                **kwargs,
+            )
+        (req,) = input_batch.req_ids
+        if req not in self.requests or req in self.terminal:
+            return self._publish_paths([req], [[]])
+        (row,) = self.sampled_rows
+        self.sampled_rows = []
+        rejected, count = row[:2]
+        start, end = map(int, input_batch.query_start_loc_np[:2])
+        end -= rejected
+        old = int(input_batch.num_computed_tokens_np[0])
+        position = old + end - start
+        stop_at, stops = self.requests[req]
+        anchor = row[1 + count] if count else None
+        if count and (position + 1 >= stop_at or anchor in stops):
+            return self._publish_paths([req], [[]])
+
+        hit = self.outcomes.pop(req, None)
+        can_propose = count > 0 and position >= int(input_batch.prefill_len_np[0])
+        if not can_propose or (hit is not None and (hit.anchor, hit.position) != (anchor, position)):
+            hit = None
+        blind = can_propose and hit is None
+        if end <= start:
+            raise RuntimeError("DFlex draft process received an empty committed feature range")
+        features = SplitDFlexSSDSpeculator._pack_features(aux_hidden_states or [last_hidden_states], [(start, end)])
+        if features.dtype != torch.bfloat16:
+            raise ValueError("DFlex draft process expects BF16 target features")
+        raw = memoryview(features.contiguous().cpu().view(torch.uint8).numpy()).cast("B")
+        seq = self.process.request(
+            "step",
+            [req, old, position, features.shape[1], bool(aux_hidden_states), anchor, stop_at, sorted(stops), blind],
+            raw,
+        )
+        if blind:
+            tokens, odds = self.process.result(seq)
+            if tokens:
+                hit = Chain(anchor, position, tokens, odds)
+        if hit is not None:
+            self.pending[req] = hit
+        return self._publish_paths([req], [hit.tokens if hit else []])

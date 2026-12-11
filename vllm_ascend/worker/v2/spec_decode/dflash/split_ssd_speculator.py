@@ -8,13 +8,11 @@ import numpy as np
 import torch
 from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
-from vllm.v1.spec_decode.dflex_tree import rejection_log_odds, truncate_at_stop
 from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
 
 from vllm_ascend.worker.v2.spec_decode.pcp_utils import disable_profiling_chunk_for_draft
 
 from .ssd_speculator import Chain, DFlexSSDSpeculator
-from .tree_attention import TreeAttention, TreeSegment
 
 logger = init_logger(__name__)
 
@@ -121,9 +119,6 @@ class SplitDFlexSSDSpeculator(DFlexSSDSpeculator):
         if writes:
             self._submit(self._write_pages, pages, writes)
 
-    def _upload(self, values, dtype):
-        return torch.as_tensor(values, dtype=dtype).pin_memory().to(self.device, non_blocking=True)
-
     def _write_pages(self, pages, writes):
         for gid, start, blocks in writes:
             scale = self.block_tables.blocks_per_kv_block[gid]
@@ -137,28 +132,8 @@ class SplitDFlexSSDSpeculator(DFlexSSDSpeculator):
                 values = (values[:, None] * scale + np.arange(scale, dtype=np.int32)).reshape(-1)
             pages.device[gid][0, first:first + len(values)].copy_(self._upload(values, torch.int32))
 
-    def _page_views(self, pages, position):
-        return {
-            gid: row[:, :self._num_kernel_pages(gid, position)]
-            for gid, row in pages.device.items()
-        }
-
-    def _num_kernel_pages(self, gid, position):
-        size = self.block_tables.kernel_block_sizes[gid]
-        return (position + size - 1) // size
-
     def _submit_successors(self, batch, index, chain, start, end, deadline):
         return self._submit(self._draft_successors, self.pages[batch.req_ids[index]], chain, deadline)
-
-    def _draft_successors(self, pages, chain, deadline):
-        if not self._wait_for_refill_slot(deadline):
-            return None
-        # The scheduler's chain is already on the host. The target has no
-        # device-side tokens or block tables to copy for this forward.
-        ids = self._upload([chain.anchor, *chain.tokens], torch.long)
-        tables = self._page_views(pages, chain.position)
-        by_layer = {name: tables[gid] for name, gid in self.layer_groups.items()}
-        return self._score_and_refill(chain, ids, self._blind_metadata, by_layer, deadline, None)
 
     def observe_ssd_verification(self, batch, sampled, num_sampled, num_rejected=None):
         if not any(req_id in self.requests for req_id in batch.req_ids):
@@ -280,32 +255,3 @@ class SplitDFlexSSDSpeculator(DFlexSSDSpeculator):
         hidden = self.model.combine_hidden_states(received) if combine else received
         layer_slots = [slots[self.layer_groups[name]] for name in self.model.get_draft_kv_cache_layer_names()]
         self.model.precompute_and_store_context_kv(hidden, metadata[0], layer_slots)
-
-    def _draft_misses(self, misses):
-        width = self.num_speculative_steps
-        ids, positions, segments = [], [], []
-        views = []
-        for j, (_, anchor, position, pages, _, _) in enumerate(misses):
-            ids.extend([anchor, *([self.parallel_drafting_token_id] * (width - 1))])
-            positions.extend(min(position + k, self.max_model_len - 1) for k in range(width))
-            segments.append(TreeSegment(j, j * width, (j + 1) * width, position))
-            views.append(self._page_views(pages, position))
-        by_layer = {name: tuple(view[gid] for view in views) for name, gid in self.layer_groups.items()}
-        hidden = self._draft_forward(
-            self._upload(ids, torch.int32),
-            self._upload(positions, torch.long),
-            TreeAttention(segments, block_tables=by_layer),
-            self._blind_metadata,
-            private_rope=True,
-        )
-        logits = self.model.compute_logits(hidden)
-        predicted = logits.argmax(-1).view(-1, width)
-        if self.policy.scoring_method == "diffusion-prefix":
-            scores = rejection_log_odds(logits, predicted.flatten()).view(-1, width).tolist()
-        else:
-            scores = [None] * len(misses)
-        result = []
-        for (_, _, position, _, stop_at, stops), row, odds in zip(misses, predicted.tolist(), scores, strict=True):
-            path = truncate_at_stop(row[:stop_at - position - 1], stops)
-            result.append((path, None if odds is None else odds[:len(path)]))
-        return result
