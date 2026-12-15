@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Persistent DFlex draft process for the single-sequence, same-card SSD backend."""
+"""Persistent DFlex draft process for single-sequence SSD serving."""
 
 import os
 import sys
@@ -9,6 +9,8 @@ from threading import Event
 from types import SimpleNamespace
 
 import torch
+from vllm.forward_context import isolated_forward_context
+from vllm.v1.worker.workspace import use_workspace_lane
 
 from .process_ssd_ipc import receive, send
 from .split_ssd_speculator import DraftPages
@@ -16,8 +18,9 @@ from .ssd_speculator import Chain
 
 
 class DraftSession:
-    def __init__(self, worker):
+    def __init__(self, worker, *, draft_graphs=False):
         self.worker = worker
+        self.graphs = None
         self.request = None
         self.length = 0
         self.pages = DraftPages({})
@@ -35,6 +38,12 @@ class DraftSession:
                 self.pages.device[gid] = torch.arange(1, blocks + 1, device=worker.device, dtype=torch.int32)[None, :]
                 self.offsets[gid] = worker.block_tables.kernel_block_sizes[gid]
         worker.side.wait_stream(torch.npu.current_stream(worker.device))
+        if draft_graphs:
+            from .ssd_graph import SSDDraftGraphs
+
+            with torch.inference_mode(), torch.npu.device(worker.device), torch.npu.stream(worker.side):
+                with isolated_forward_context(), use_workspace_lane(1):
+                    self.graphs = SSDDraftGraphs(worker, self.pages)
 
     def step(self, payload, raw):
         req, old, end, cols, combine, anchor, stop_at, stops, blind = payload
@@ -53,6 +62,8 @@ class DraftSession:
         w.model.precompute_and_store_context_kv(hidden, pos, layer_slots)
         self.length = end
         if blind:
+            if self.graphs is not None:
+                return self.graphs.fresh(anchor, end, stop_at, set(stops))
             (proposal,) = w._draft_misses([(0, anchor, end, self.pages, stop_at, set(stops))])
             return proposal
         return None
@@ -62,16 +73,19 @@ class DraftSession:
         chain = Chain(**values)
         if req != self.request or chain.position != self.length:
             raise RuntimeError("DFlex successor scoring received stale draft context")
-        batch = self.worker._draft_successors(self.pages, chain, deadline)
+        if self.graphs is not None and len(chain.tokens) == self.worker.num_speculative_steps:
+            batch = self.graphs.successors(chain, deadline)
+        else:
+            batch = self.worker._draft_successors(self.pages, chain, deadline)
         if batch is None:
             return None
         batch.ready.synchronize()
         return [asdict(candidate) for candidate in batch.candidates()]
 
 
-def serve(wrapper, connection):
+def serve(wrapper, connection, draft_graphs):
     worker = wrapper.model_runner.speculator
-    session = DraftSession(worker)
+    session = DraftSession(worker, draft_graphs=draft_graphs)
     send(
         connection,
         [0, "ok", dict(pid=os.getpid(), device=torch.npu.current_device(), cpus=sorted(os.sched_getaffinity(0)))],
@@ -122,13 +136,13 @@ def main():
     from vllm import LLM
 
     with Connection(int(sys.argv[1])) as connection:
-        args = receive(connection)
+        args, draft_graphs = receive(connection)
         try:
             engine = LLM(**args)
             try:
                 # UniProcExecutor calls serve in this process with its initialized worker.
                 with torch.inference_mode():
-                    (seq,) = engine.collective_rpc(serve, args=(connection,))
+                    (seq,) = engine.collective_rpc(serve, args=(connection, draft_graphs))
             finally:
                 engine.llm_engine.engine_core.shutdown()
                 del engine

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Eager attention for ragged DFlex trees on top of verified paged context."""
+"""Attention for DFlex trees on top of verified paged context."""
 
 from dataclasses import dataclass, field
 
@@ -12,7 +12,7 @@ class TreeSegment:
     request: int
     start: int
     end: int
-    context: int
+    context: int | torch.Tensor
     # Columns after the committed context are cached AR rows, then fresh rows.
     visible: torch.Tensor | None = None
     cached_rows: list[int] | slice = field(default_factory=list)
@@ -43,20 +43,32 @@ def attend_paged_branch(impl, query, key_cache, value_cache, block_table, length
 
     # Fixed-shape fusion attention supports the arbitrary tree mask. Its
     # max/sum statistics give the normalization mass of the private rows.
+    # A device-resident position denotes the draft worker's captured path.
+    # Keep mask generation on the capture stream, including during warmup.
+    replay = isinstance(length, torch.Tensor)
+    options = {"gen_mask_parallel": False, "sync": True} if replay else {}
     branch, maxima, sums, *_ = torch.ops.npu.npu_fusion_attention(
         q.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0), impl.num_heads, "BSND",
-        atten_mask=mask, scale=impl.scale, keep_prob=1.0,
+        atten_mask=mask, scale=impl.scale, keep_prob=1.0, **options,
     )
     branch = branch.squeeze(0)
-    if not length:
+    if not replay and not length:
         return branch
 
     k_pages, v_pages, page_size = impl._get_kv_cache_view(key_cache, value_cache)
-    prefix, prefix_lse = torch.ops.npu.npu_fused_infer_attention_score(
-        q, k_pages, v_pages, block_table=block_table, block_size=page_size, input_layout="TND",
-        actual_seq_lengths=[len(q)], actual_seq_lengths_kv=[length], num_heads=impl.num_heads,
+    prefix_args = dict(
+        block_table=block_table, block_size=page_size, input_layout="TND",
+        actual_seq_lengths=[len(q)], num_heads=impl.num_heads,
         num_key_value_heads=impl.num_kv_heads, scale=impl.scale, sparse_mode=0, softmax_lse_flag=True,
     )
+    if replay:
+        from .ssd_graph import capture_prefix_attention
+
+        prefix, prefix_lse = capture_prefix_attention(q, k_pages, v_pages, **prefix_args)
+    else:
+        prefix, prefix_lse = torch.ops.npu.npu_fused_infer_attention_score(
+            q, k_pages, v_pages, actual_seq_lengths_kv=[length], **prefix_args
+        )
     # BSND statistics have shape [batch, heads, rows, 8] with repeated lanes.
     branch_lse = (maxima[0, :, :, :1] + sums[0, :, :, :1].log()).transpose(0, 1)
     weight = torch.sigmoid(branch_lse - prefix_lse)

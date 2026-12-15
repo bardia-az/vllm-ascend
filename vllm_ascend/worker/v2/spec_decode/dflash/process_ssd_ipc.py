@@ -23,7 +23,7 @@ def receive(connection):
 
 
 class DraftProcess:
-    def __init__(self, engine_args, device_index, cpu_cores):
+    def __init__(self, engine_args, device_index, cpu_cores, *, draft_graphs=False):
         self.connection, peer = Pipe()
         self.sequence = 0
         device_var = current_platform.device_control_env_var
@@ -46,7 +46,7 @@ class DraftProcess:
         finally:
             peer.close()
         try:
-            send(self.connection, engine_args)
+            send(self.connection, [engine_args, draft_graphs])
             ready = self.result(0, timeout=envs.VLLM_ENGINE_READY_TIMEOUT_S)
             if ready["pid"] != self.process.pid or ready["device"] != 0 or set(ready["cpus"]) != expected_cpus:
                 raise RuntimeError(f"Unexpected SSD drafter placement: {ready}")

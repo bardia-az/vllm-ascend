@@ -77,8 +77,13 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
         super().__init__(config, device)
         self.policy = self.speculative_config.dflex_tree
         self.capacity = self.policy.node_capacity(self.num_speculative_steps)
-        if not config.model_config.enforce_eager or self.requires_non_causal:
-            raise ValueError("DFlex trees require eager execution and a causal revealed-prefix checkpoint")
+        # SSD verifies an ordinary linear chain. Only the dedicated process
+        # backend can keep tree construction outside the target's graph.
+        linear_target = self.policy.mode == "ssd" and self.policy.draft_process
+        if not config.model_config.enforce_eager and not linear_target:
+            raise ValueError("DFlex trees require eager execution unless using SSD with draft_process")
+        if self.requires_non_causal:
+            raise ValueError("DFlex trees require a causal revealed-prefix checkpoint")
         parallel = config.parallel_config
         if max(parallel.world_size, parallel.data_parallel_size, parallel.prefill_context_parallel_size) != 1:
             raise ValueError("DFlex trees require a single-rank target")

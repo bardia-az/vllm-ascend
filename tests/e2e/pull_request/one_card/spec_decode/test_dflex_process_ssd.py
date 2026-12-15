@@ -9,8 +9,10 @@ from vllm import LLM, SamplingParams
 from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 
 
-def draft_pid(wrapper):
-    return wrapper.model_runner.speculator.process.process.pid
+def draft_status(wrapper):
+    runner = wrapper.model_runner
+    spec = runner.speculator
+    return spec.process.process.pid, spec.draft_graphs, runner.cudagraph_manager.captured_token_counts()
 
 
 def test_dflex_process_matches_colocated_and_retires_child(monkeypatch):
@@ -24,13 +26,15 @@ def test_dflex_process_matches_colocated_and_retires_child(monkeypatch):
     prompts = ["The first fifty prime numbers are", "List the positive integers from 1 to 100."]
     params = SamplingParams(temperature=0, max_tokens=48, ignore_eos=True)
     outputs = []
-    for separate in (False, True):
+    for separate, graphs in ((False, False), (True, False), (True, True)):
         policy = dict(mode="ssd", draft_process=separate, num_rejection_points=2, num_correction_candidates=3)
+        capture = dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[16])
         model = LLM(
             model=target,
             dtype="bfloat16",
             tensor_parallel_size=1,
-            enforce_eager=True,
+            enforce_eager=not graphs,
+            compilation_config=capture if graphs else {},
             async_scheduling=False,
             max_model_len=512,
             max_num_batched_tokens=512,
@@ -42,12 +46,15 @@ def test_dflex_process_matches_colocated_and_retires_child(monkeypatch):
             generation_config="vllm",
             additional_config={"enable_cpu_binding": False},
             speculative_config=dict(
-                method="dflex", model=draft, num_speculative_tokens=15, enforce_eager=True, dflex_tree=policy
+                method="dflex", model=draft, num_speculative_tokens=15, enforce_eager=not graphs, dflex_tree=policy
             ),
         )
         try:
             if separate:
-                (pid,) = model.collective_rpc(draft_pid)
+                ((pid, draft_graphs, sizes),) = model.collective_rpc(draft_status)
+                assert draft_graphs == graphs
+                if graphs:
+                    assert 16 in sizes
                 os.kill(pid, 0)
             completions = model.generate(prompts, params, use_tqdm=False)
             tokens = [out.outputs[0].token_ids for out in completions]
@@ -68,4 +75,4 @@ def test_dflex_process_matches_colocated_and_retires_child(monkeypatch):
                 time.sleep(0.1)
             else:
                 pytest.fail(f"DFlex draft process {pid} still exists after engine shutdown")
-    assert outputs[0] == outputs[1]
+    assert outputs[0] == outputs[1] == outputs[2]

@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Verify on the target while an owned process drafts on the same Ascend device."""
+"""Verify on the target while an owned process drafts on a selected Ascend device."""
 
+import copy
 from dataclasses import asdict
 
 import torch
+from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.v1.spec_decode.dflex_ssd import Successor
 
 from .process_ssd_ipc import DraftProcess
@@ -36,7 +38,8 @@ def child_engine_args(config):
     model = config.model_config
     spec = config.speculative_config
     policy = asdict(spec.dflex_tree)
-    policy.update(draft_process=False, draft_cpu_cores=None)
+    # The child sees just one NPU and owns its own private page table.
+    policy.update(draft_process=False, draft_cpu_cores=None, draft_device_index=None)
     draft = dict(
         method="dflex",
         model=spec.model,
@@ -80,6 +83,32 @@ def child_engine_args(config):
     )
 
 
+def use_draft_graphs(config):
+    if config.model_config.enforce_eager:
+        return False
+    spec = config.speculative_config
+    compilation = config.compilation_config
+    if (
+        compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+        or spec.num_speculative_tokens + 1 not in (compilation.cudagraph_capture_sizes or ())
+    ):
+        raise ValueError("DFlex process SSD requires FULL_DECODE_ONLY with a full-width target capture")
+    if spec.enforce_eager:
+        return False
+    tree = spec.dflex_tree
+    if (
+        tree.scoring_method != "ar-prefix"
+        or tree.redraft_method != "ar-correction"
+        or not tree.pack_ssd_refill
+        or tree.successor_length not in (None, spec.num_speculative_tokens)
+    ):
+        raise ValueError(
+            "DFlex draft graphs require ar-prefix scoring, ar-correction and full-width packed refill. "
+            "Set enforce_eager=true in the speculative config for target graphs only."
+        )
+    return True
+
+
 class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
     observe_ssd_verification = SplitDFlexSSDSpeculator.observe_ssd_verification
 
@@ -87,7 +116,7 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         if config.scheduler_config.max_num_seqs != 1 or config.cache_config.enable_prefix_caching:
             raise ValueError("DFlex draft_process requires --max-num-seqs 1 and --no-enable-prefix-caching")
         if not config.cache_config.kv_cache_memory_bytes:
-            raise ValueError("Set --kv-cache-memory-bytes to a per-engine KV budget for same-card draft_process")
+            raise ValueError("Set --kv-cache-memory-bytes to a per-engine KV budget for draft_process")
         if (
             config.model_config.dtype != torch.bfloat16
             or config.model_config.enable_sleep_mode
@@ -95,6 +124,15 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             or config.speculative_config.draft_model_config.quantization
         ):
             raise ValueError("DFlex draft_process requires unquantized BF16 weights and sleep mode disabled")
+        self.draft_graphs = use_draft_graphs(config)
+        if self.draft_graphs:
+            # The parent never runs the live drafter. Disable the ordinary
+            # DFlash capture here without changing the target engine config.
+            config = copy.copy(config)
+            config.compilation_config = copy.copy(config.compilation_config)
+            config.compilation_config.mode = CompilationMode.NONE
+            config.speculative_config = copy.copy(config.speculative_config)
+            config.speculative_config.enforce_eager = True
         super().__init__(config, device)
         self.process = None
         self.sampled_rows = []
@@ -103,7 +141,15 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         super().set_attn(*args, **kwargs)
         if self.process is None:
             index = self.device.index if self.device.index is not None else torch.npu.current_device()
-            self.process = DraftProcess(child_engine_args(self.vllm_config), index, self.policy.draft_cpu_cores)
+            if self.policy.draft_device_index is not None:
+                if self.policy.draft_device_index == index:
+                    raise ValueError("Omit draft_device_index to share the target NPU")
+                index = self.policy.draft_device_index
+                if index >= torch.npu.device_count():
+                    raise ValueError(f"DFlex SSD draft_device_index={index} is outside the visible NPU list")
+            self.process = DraftProcess(
+                child_engine_args(self.vllm_config), index, self.policy.draft_cpu_cores, draft_graphs=self.draft_graphs
+            )
 
     def shutdown_pipeline(self):
         try:

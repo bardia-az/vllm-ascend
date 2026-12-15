@@ -261,6 +261,13 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
     def _refill(self, chain, plan, metadata=None, trace=None):
         if trace:
             trace.mark("refill_start")
+        result = self._publish_candidates(*self._refill_tensors(chain.position, plan, metadata))
+        if trace:
+            trace.mark("refill_end")
+        return result
+
+    def _refill_tensors(self, position, plan, metadata):
+        """Keep refill on device so a graph can replay it before the host copy."""
         length = self.successor_length
         steps = torch.arange(len(plan.ids), device=self.device)
         offsets = torch.arange(length, device=self.device)
@@ -274,7 +281,7 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
             query = boundaries.new_full((len(boundaries), length), self.parallel_drafting_token_id)
             if self.policy.redraft_method == "ar-correction":
                 query[:, 0] = first
-            positions = chain.position + boundaries[:, None] + 1 + offsets
+            positions = position + boundaries[:, None] + 1 + offsets
             # Past-limit padding is discarded at lookup. Keep its RoPE lookup in bounds.
             positions = positions.clamp_max(self.max_model_len - 1)
             ids, pos = query.flatten(), positions.flatten()
@@ -286,16 +293,16 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
                 visible = torch.cat((prefix_visible, same_branch & (rows[None, :] <= rows[:, None])), dim=1)
                 if prefix_rows:
                     ids = torch.cat((plan.ids, ids))
-                    pos = torch.cat((chain.position + steps, pos))
+                    pos = torch.cat((position + steps, pos))
                     prefix_mask = torch.nn.functional.pad(steps[:, None] >= steps[None, :], (0, len(rows)))
                     visible = torch.cat((prefix_mask, visible))
-                segments = [TreeSegment(0, 0, len(ids), chain.position, visible, [] if prefix_rows else slice(None))]
+                segments = [TreeSegment(0, 0, len(ids), position, visible, [] if prefix_rows else slice(None))]
             else:
                 segments = []
                 causal = offsets[None, :] <= offsets[:, None]
                 for i, cut in enumerate(boundaries.unbind()):
                     visible = torch.cat(((steps <= cut).expand(length, -1), causal), dim=1)
-                    segments.append(TreeSegment(0, i * length, (i + 1) * length, chain.position, visible, slice(None)))
+                    segments.append(TreeSegment(0, i * length, (i + 1) * length, position, visible, slice(None)))
             attention = TreeAttention(segments, ar_cache=plan.ar_cache, block_tables=plan.block_tables)
             refill = self._draft_forward(ids, pos, attention, metadata, private_rope=True)
             if prefix_rows:
@@ -307,13 +314,14 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
             probabilities.append(confidence)
             if self.policy.scoring_method == "diffusion-prefix":
                 odds.append(rejection_log_odds(logits, predicted).view(-1, length))
-        tokens = host_copy(torch.cat(results))
-        probs = host_copy(torch.cat(probabilities))
-        deltas = host_copy(torch.cat(odds)) if odds else None
+        return torch.cat(results), torch.cat(probabilities), torch.cat(odds) if odds else None
+
+    def _publish_candidates(self, results, probabilities, odds):
+        tokens = host_copy(results)
+        probs = host_copy(probabilities)
+        deltas = host_copy(odds) if odds is not None else None
         event = torch.npu.Event()
         event.record(self.side)
-        if trace:
-            trace.mark("refill_end")
         return CandidateBatch(tokens, probs, event, deltas)
 
     def _upload(self, values, dtype):
