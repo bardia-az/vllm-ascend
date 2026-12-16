@@ -73,7 +73,7 @@ class DraftSession:
         chain = Chain(**values)
         if req != self.request or chain.position != self.length:
             raise RuntimeError("DFlex successor scoring received stale draft context")
-        if self.graphs is not None and len(chain.tokens) == self.worker.num_speculative_steps:
+        if self.graphs is not None:
             batch = self.graphs.successors(chain, deadline)
         else:
             batch = self.worker._draft_successors(self.pages, chain, deadline)

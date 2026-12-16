@@ -75,7 +75,7 @@ def test_process_graph_modes_require_compatible_capture_and_refill():
     assert not use_draft_graphs(config)
 
 
-def test_short_chain_uses_eager_scoring_and_full_chain_replays():
+def test_short_and_full_chains_replay_and_eager_mode_remains_available():
     session = object.__new__(DraftSession)
     session.worker = Mock(num_speculative_steps=3)
     session.worker._draft_successors.return_value = None
@@ -85,13 +85,18 @@ def test_short_chain_uses_eager_scoring_and_full_chain_replays():
     deadline = Event()
     for tokens in ([1, 2], [1, 2, 3]):
         session.score(["req", dict(anchor=4, position=7, tokens=tokens)], deadline)
-    session.worker._draft_successors.assert_called_once_with(session.pages, Chain(4, 7, [1, 2]), deadline)
-    session.graphs.successors.assert_called_once_with(Chain(4, 7, [1, 2, 3]), deadline)
+    session.worker._draft_successors.assert_not_called()
+    assert [args[0][0] for args in session.graphs.successors.call_args_list] == [
+        Chain(4, 7, [1, 2]), Chain(4, 7, [1, 2, 3])
+    ]
+    session.graphs = None
+    session.score(["req", dict(anchor=4, position=7, tokens=[1])], deadline)
+    session.worker._draft_successors.assert_called_once_with(session.pages, Chain(4, 7, [1]), deadline)
 
 
 def test_replay_updates_inputs_and_honors_stop_limits_and_cancellation():
     graphs = object.__new__(SSDDraftGraphs)
-    graphs.worker = Mock()
+    graphs.worker = Mock(num_speculative_steps=3)
     graphs.worker._upload.side_effect = lambda values, dtype: torch.tensor(values, dtype=dtype)
     graphs.inputs = torch.zeros(5, dtype=torch.long)
     graphs.masked = torch.full((3,), 99, dtype=torch.int32)
@@ -102,8 +107,55 @@ def test_replay_updates_inputs_and_honors_stop_limits_and_cancellation():
     assert graphs.inputs[:2].tolist() == [17, 3]
     deadline = Event()
     graphs.ar, graphs.rank, graphs.refill = Mock(), Mock(), Mock()
+    graphs.by_width = {3: (graphs.ar, graphs.rank, graphs.refill, None)}
     graphs.rank.run.side_effect = lambda pos: deadline.set()
     assert graphs.successors(Chain(5, 26, [4, 3, 2]), deadline) is None
     graphs.ar.run.assert_called_once_with(26)
     assert graphs.inputs.tolist() == [26, 5, 4, 3, 2]
     graphs.refill.run.assert_not_called()
+
+
+@pytest.mark.parametrize("width", list(range(1, 16)))
+def test_exact_replay_selects_the_same_width_for_all_stages(width):
+    g = object.__new__(SSDDraftGraphs)
+    g.worker = Mock(num_speculative_steps=15)
+    g.worker._upload.side_effect = lambda values, dtype: torch.tensor(values, dtype=dtype)
+    g.inputs = torch.full((17,), -1, dtype=torch.long)
+    g.by_width = {n: (Mock(), Mock(), Mock(output=(n,)), None) for n in range(1, 16)}
+    for count in (15, width, 1, width):
+        g.successors(Chain(42, 19, [8] * count), Event())
+        assert g.inputs[:count + 2].tolist() == [19, 42] + [8] * count
+        g.worker._publish_candidates.assert_called_with(count)
+    for n, stages in g.by_width.items():
+        for stage in stages[:3]:
+            assert stage.run.call_count == (15, width, 1, width).count(n)
+    for count in (0, 16):
+        with pytest.raises(ValueError):
+            g.successors(Chain(42, 19, [8] * count), Event())
+
+
+def test_graph_init_builds_each_width_with_the_expected_anchor(monkeypatch):
+    from vllm_ascend.worker.v2.spec_decode.dflash import ssd_graph as module
+
+    class Stage:
+        def __init__(self, forward, stream, update, pool):
+            assert pool is handle
+            self.output = forward()
+
+    handle = object()
+    monkeypatch.setattr(module, "current_platform", SimpleNamespace(graph_pool_handle=lambda: handle))
+    monkeypatch.setattr(module, "_DraftStage", Stage)
+    monkeypatch.setattr(module.torch.npu, "Stream", Mock(return_value=None))
+    worker = Mock(num_speculative_steps=15, device="cpu", max_model_len=32768,
+                  layer_groups={}, parallel_drafting_token_id=99)
+    worker.policy = DFlexTreeConfig(mode="ssd", draft_process=True)
+    worker._draft_forward.side_effect = lambda ids, positions, attention, *a, **kw: torch.ones(len(ids), 32)
+    worker.model.compute_logits.side_effect = lambda hidden: hidden
+    worker._refill_tensors.side_effect = lambda pos, plan, meta: (len(plan.ids), len(plan.cuts))
+    graphs = SSDDraftGraphs(worker, Mock())
+    assert graphs.masked.tolist() == [1] + [99] * 14
+    assert set(graphs.by_width) == set(range(1, 16))
+    for w, (ar, rank, refill, causal) in graphs.by_width.items():
+        assert ar.output[0].shape == (w + 1, 32)
+        assert causal.shape == (w + 1, w + 1)
+        assert refill.output == (w + 1, min(2, w + 1) * worker.policy.num_correction_candidates)

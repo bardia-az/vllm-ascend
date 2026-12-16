@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Full-width DFlex graph capture in the dedicated Ascend SSD process."""
+"""Exact-width DFlex graph capture in the dedicated Ascend SSD process."""
 
 import torch
 import torch_npu
 from vllm.logger import logger
+from vllm.platforms import current_platform
 from vllm.model_executor.offloader.base import get_offloader
 from vllm.v1.spec_decode.dflex_tree import truncate_at_stop
 
@@ -38,14 +39,14 @@ def capture_prefix_attention(query, key, value, **kwargs):
 class _DraftStage:
     """Capture one stage, retaining its outputs as inputs to later stages."""
 
-    def __init__(self, forward, stream, update_stream):
+    def __init__(self, forward, stream, update_stream, pool):
         self.graph = UpdatableGraph()
         self.stream = stream
         self.update_stream = update_stream
         forward()
         stream.synchronize()
         get_offloader().sync_prev_onload()
-        with torch.npu.graph(self.graph, stream=stream):
+        with torch.npu.graph(self.graph, stream=stream, pool=pool):
             self.output = forward()
             get_offloader().join_after_forward()
         # Capture itself does not populate the buffers for the next stage.
@@ -74,16 +75,14 @@ class SSDDraftGraphs:
         # Host-side attention metadata receives the same length via ContextSource.
         self.inputs = torch.ones(width + 2, dtype=torch.long, device=device)
         position = self.inputs[:1]
-        ids = self.inputs[1:]
         tables = {name: pages.device[gid] for name, gid in worker.layer_groups.items()}
         metadata = worker._blind_metadata
         self.masked = torch.full((width,), worker.parallel_drafting_token_id, dtype=torch.int32, device=device)
-        self.masked[:1].copy_(ids[:1])
+        self.masked[:1].copy_(self.inputs[1:2])
         # These tensors are allocated outside the graph pools. Keep their
         # storage alive even after the capture closures go out of scope.
         self.offsets = torch.arange(width + 1, device=device)
         self.causal = torch.ones((width, width), device=device, dtype=torch.bool).tril()
-        self.ar_causal = torch.ones((width + 1, width + 1), device=device, dtype=torch.bool).tril()
 
         def fresh():
             positions = (self.offsets[:width] + position).clamp_max(worker.max_model_len - 1)
@@ -91,25 +90,43 @@ class SSDDraftGraphs:
             hidden = worker._draft_forward(self.masked, positions, attention, metadata, private_rope=True)
             return worker.model.compute_logits(hidden).argmax(-1)
 
+        # All stages execute on one ordered draft stream. Keep the outputs
+        # alive and reuse transient workspace instead of reserving 46 pools.
+        self.pool = current_platform.graph_pool_handle()
+        self.blind = _DraftStage(fresh, worker.side, update_stream, self.pool)
+        self.by_width = {}
+        for count in range(width, 0, -1):
+            self.by_width[count] = self._capture_chain(count, tables, metadata, update_stream)
+        logger.info("Captured DFlex SSD fresh graph and exact AR, rank and refill graphs for widths 1..%d", width)
+
+    def _capture_chain(self, width, tables, metadata, update_stream):
+        # No padded rows. Match the eager AR length, bonus row, rank fan-out
+        # and packed attention shape even for a one-token suffix.
+        worker = self.worker
+        position = self.inputs[:1]
+        ids = self.inputs[1 : width + 2]
+        offsets = self.offsets[: width + 1]
+        causal = torch.ones((width + 1, width + 1), device=worker.device, dtype=torch.bool).tril()
+
         def score():
             attention = TreeAttention(
-                [TreeSegment(0, 0, width + 1, position, self.ar_causal)], capture_ar=True, block_tables=tables
+                [TreeSegment(0, 0, width + 1, position, causal)], capture_ar=True, block_tables=tables
             )
-            hidden = worker._draft_forward(ids, self.offsets + position, attention, metadata, private_rope=True)
+            hidden = worker._draft_forward(ids, offsets + position, attention, metadata, private_rope=True)
             return worker.model.compute_logits(hidden), attention.saved
 
         def rank():
-            return score_boundaries(self.ar.output[0], ids[1:], worker.policy, None)
+            return score_boundaries(ar.output[0], ids[1:], worker.policy, None)
 
         def refill():
-            plan = RefillPlan(*self.rank.output, ids, self.ar.output[1], tables)
+            plan = RefillPlan(*ranked.output, ids, ar.output[1], tables)
             return worker._refill_tensors(position, plan, metadata)
 
-        self.blind = _DraftStage(fresh, worker.side, update_stream)
-        self.ar = _DraftStage(score, worker.side, update_stream)
-        self.rank = _DraftStage(rank, worker.side, update_stream)
-        self.refill = _DraftStage(refill, worker.side, update_stream)
-        logger.info("Captured DFlex SSD draft graphs for fresh, AR, rank and packed refill (width %d)", width)
+        ar = _DraftStage(score, worker.side, update_stream, self.pool)
+        ranked = _DraftStage(rank, worker.side, update_stream, self.pool)
+        packed = _DraftStage(refill, worker.side, update_stream, self.pool)
+        # Keep the captured mask allocation alive alongside the three graphs.
+        return ar, ranked, packed, causal
 
     def fresh(self, anchor, position, stop_at, stops):
         self.inputs[:2].copy_(self.worker._upload([position, anchor], torch.long))
@@ -121,10 +138,15 @@ class SSDDraftGraphs:
     def successors(self, chain, deadline):
         if not self.worker._wait_for_refill_slot(deadline):
             return None
-        self.inputs.copy_(self.worker._upload([chain.position, chain.anchor, *chain.tokens], torch.long))
-        self.ar.run(chain.position)
-        self.rank.run(chain.position)
+        width = len(chain.tokens)
+        if width not in self.by_width:
+            raise ValueError("SSD graph requires a nonempty chain within the captured range")
+        ar, ranked, packed, _ = self.by_width[width]
+        data = self.worker._upload([chain.position, chain.anchor, *chain.tokens], torch.long)
+        self.inputs[: width + 2].copy_(data)
+        ar.run(chain.position)
+        ranked.run(chain.position)
         if deadline.is_set():
             return None
-        self.refill.run(chain.position)
-        return self.worker._publish_candidates(*self.refill.output)
+        packed.run(chain.position)
+        return self.worker._publish_candidates(*packed.output)
