@@ -10,10 +10,88 @@ from vllm.config import CUDAGraphMode
 from vllm.config.speculative import DFlexTreeConfig
 
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_ipc import DraftProcess, receive, send
-from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_speculator import ProcessCandidates, use_draft_graphs
+from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_speculator import (
+    ProcessCandidates,
+    ProcessDFlexSSDSpeculator,
+    use_draft_graphs,
+)
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_worker import DraftSession
 from vllm_ascend.worker.v2.spec_decode.dflash.ssd_graph import SSDDraftGraphs
 from vllm_ascend.worker.v2.spec_decode.dflash.ssd_speculator import Chain
+
+
+@pytest.fixture
+def process_step():
+    spec = object.__new__(ProcessDFlexSSDSpeculator)
+    spec.process = Mock()
+    spec.process.request.return_value = 7
+    spec.requests = {"r": (64, {9})}
+    spec.terminal, spec.outcomes, spec.pending = set(), {}, {}
+    spec.sampled_rows = [[2, 2, 4, 5]]
+    spec.num_speculative_steps = 3
+    spec.draft_tokens = torch.full((1, 3), 99)
+    batch = SimpleNamespace(
+        req_ids=["r"], query_start_loc_np=[0, 4], num_computed_tokens_np=[8], prefill_len_np=[8]
+    )
+    features = torch.arange(8).reshape(4, 2).to(torch.bfloat16)
+    return spec, batch, features
+
+
+@pytest.mark.parametrize("case", ["miss", "hit", "wrong_anchor", "wrong_position"])
+def test_submit_sends_only_committed_features_and_finish_publishes_once(process_step, case):
+    spec, batch, features = process_step
+    if case != "miss":
+        spec.outcomes["r"] = Chain(4 if case == "wrong_anchor" else 5, 9 if case == "wrong_position" else 10, [6])
+    spec.process.result.return_value = ([7, 9], None)
+    step = spec.submit_step(batch, None, [features, features])
+    spec.process.result.assert_not_called()
+    assert not spec.pending and spec.draft_tokens.tolist() == [[99, 99, 99]]
+    op, payload, raw = spec.process.request.call_args.args
+    assert op == "step" and payload == ["r", 8, 10, 4, True, 5, 64, [9], case != "hit"]
+    assert bytes(raw) == torch.cat([features[:2]] * 2, dim=1).view(torch.uint8).numpy().tobytes()
+    path = [6] if case == "hit" else [7, 9]
+    assert spec.finish_step(step).tolist() == [path + [0] * (3 - len(path))]
+    assert spec.scheduled_trees.draft_token_ids == [path]
+    assert spec.pending == {"r": Chain(5, 10, path)}
+    spec.process.request.assert_called_once()
+    if case == "hit":
+        spec.process.result.assert_not_called()
+    else:
+        spec.process.result.assert_called_once_with(7)
+
+
+@pytest.mark.parametrize("case", ["terminal", "ineligible", "stop", "budget"])
+def test_completed_or_ineligible_request_sends_no_step(process_step, case):
+    spec, batch, features = process_step
+    if case == "terminal":
+        spec.terminal.add("r")
+    elif case == "ineligible":
+        spec.requests.clear()
+    else:
+        spec.requests["r"] = (11, set()) if case == "budget" else (64, {5})
+    step = spec.submit_step(batch, features, None)
+    assert spec.finish_step(step).tolist() == [[0, 0, 0]]
+    assert spec.scheduled_trees.draft_token_ids == [[]] and not spec.pending
+    spec.process.request.assert_not_called()
+    spec.process.result.assert_not_called()
+
+
+def test_chunked_prefill_still_updates_worker_synchronously_without_drafting(process_step):
+    spec, batch, features = process_step
+    spec.sampled_rows = [[0, 0]]
+    batch.prefill_len_np = [24]
+    assert spec.propose(batch, None, None, features, None).tolist() == [[0, 0, 0]]
+    assert spec.process.request.call_args.args[1] == ["r", 8, 12, 2, False, None, 64, [9], False]
+    spec.process.result.assert_not_called()
+
+
+def test_failed_worker_reply_never_publishes_stale_tokens(process_step):
+    spec, batch, features = process_step
+    spec.process.result.side_effect = RuntimeError("worker failed")
+    step = spec.submit_step(batch, features, None)
+    with pytest.raises(RuntimeError, match="worker failed"):
+        spec.finish_step(step)
+    assert not spec.pending and spec.draft_tokens.tolist() == [[99, 99, 99]]
 
 
 def test_expired_candidates_do_not_consume_next_blind_proposal():

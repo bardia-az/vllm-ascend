@@ -3,6 +3,7 @@
 
 import copy
 from dataclasses import asdict
+from typing import NamedTuple
 
 import torch
 from vllm.config import CompilationMode, CUDAGraphMode
@@ -11,6 +12,14 @@ from vllm.v1.spec_decode.dflex_ssd import Successor
 from .process_ssd_ipc import DraftProcess
 from .split_ssd_speculator import SplitDFlexSSDSpeculator
 from .ssd_speculator import Chain, DFlexSSDSpeculator
+
+
+class DraftStep(NamedTuple):
+    req: str
+    hit: Chain | None = None
+    fresh_seq: int | None = None
+    anchor: int | None = None
+    position: int | None = None
 
 
 class ProcessCandidates:
@@ -184,9 +193,13 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
                 dummy_run=True,
                 **kwargs,
             )
+        return self.finish_step(self.submit_step(input_batch, last_hidden_states, aux_hidden_states))
+
+    def submit_step(self, input_batch, last_hidden_states, aux_hidden_states) -> DraftStep:
+        """Send committed features once. Only a fresh draft needs a reply."""
         (req,) = input_batch.req_ids
         if req not in self.requests or req in self.terminal:
-            return self._publish_paths([req], [[]])
+            return DraftStep(req)
         (row,) = self.sampled_rows
         self.sampled_rows = []
         rejected, count = row[:2]
@@ -197,7 +210,7 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         stop_at, stops = self.requests[req]
         anchor = row[1 + count] if count else None
         if count and (position + 1 >= stop_at or anchor in stops):
-            return self._publish_paths([req], [[]])
+            return DraftStep(req)
 
         hit = self.outcomes.pop(req, None)
         can_propose = count > 0 and position >= int(input_batch.prefill_len_np[0])
@@ -215,8 +228,13 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             [req, old, position, features.shape[1], bool(aux_hidden_states), anchor, stop_at, sorted(stops), blind],
             raw,
         )
-        if blind:
-            tokens, odds = self.process.result(seq)
+        return DraftStep(req, hit, seq if blind else None, anchor, position)
+
+    def finish_step(self, step: DraftStep) -> torch.Tensor:
+        """Publish the matched or freshly returned chain at the usual proposal point."""
+        req, hit, fresh_seq, anchor, position = step
+        if fresh_seq is not None:
+            tokens, odds = self.process.result(fresh_seq)
             if tokens:
                 hit = Chain(anchor, position, tokens, odds)
         if hit is not None:
