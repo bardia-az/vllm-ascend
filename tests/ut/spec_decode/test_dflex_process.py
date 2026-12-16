@@ -4,6 +4,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
@@ -35,6 +36,51 @@ def process_step():
     )
     features = torch.arange(8).reshape(4, 2).to(torch.bfloat16)
     return spec, batch, features
+
+
+@pytest.mark.parametrize("width", range(1, 16))
+def test_async_output_matches_device_rows_at_every_rejection_and_bonus(process_step, width):
+    spec, batch, _ = process_step
+    batch.cu_num_logits_np = np.array([0, width + 1], dtype=np.int32)
+    spec.inflight = {"r": object()}
+    spec._match_ssd_verification = Mock()
+    for count in range(1, width + 2):
+        # The event makes the host arrays visible. Padding is not a committed ID.
+        output = SimpleNamespace(copy_event=Mock())
+        ids = np.arange(16, dtype=np.int32).reshape(1, -1)
+        ids[0, count:] = -1
+
+        def complete_copy():
+            output.num_sampled_tokens_np = np.array([count], dtype=np.int32)
+            output.sampled_token_ids = ids
+
+        output.copy_event.synchronize.side_effect = complete_copy
+        spec.observe_ssd_output(batch, output)
+        output.copy_event.synchronize.assert_called_once_with()
+        row = [count, *range(count)]
+        spec._match_ssd_verification.assert_called_once_with(batch, [row])
+        spec._match_ssd_verification.reset_mock()
+        assert spec.sampled_rows == [[width + 1 - count, *row]]
+        assert np.all(ids[0, count:] == -1)
+
+
+def test_ineligible_request_does_not_wait_for_output_copy(process_step):
+    spec, batch, _ = process_step
+    spec.requests.clear()
+    output = Mock()
+    spec.observe_ssd_output(batch, output)
+    assert not spec.sampled_rows
+    output.copy_event.synchronize.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [0, 5])
+def test_invalid_decode_count_never_reaches_matching(process_step, count):
+    spec, batch, _ = process_step
+    batch.cu_num_logits_np = [0, 4]
+    output = SimpleNamespace(copy_event=Mock(), num_sampled_tokens_np=[count])
+    with pytest.raises(RuntimeError, match="Invalid DFlex decode count"):
+        spec.observe_ssd_output(batch, output)
+    spec.process.request.assert_not_called()
 
 
 @pytest.mark.parametrize("case", ["miss", "hit", "wrong_anchor", "wrong_position"])

@@ -171,6 +171,24 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         seq = self.process.request("score", [batch.req_ids[index], asdict(chain)])
         return ProcessCandidates(self.process, seq)
 
+    def observe_ssd_output(self, batch, output):
+        """Match a single decode from the standard output copy before postprocessing."""
+        (req,) = batch.req_ids
+        if req not in self.requests:
+            self.sampled_rows = []
+            return
+        # Decode rejects one position per unconsumed logit, including the
+        # bonus position in the width. Short proposals use their actual width.
+        width = int(batch.cu_num_logits_np[1] - batch.cu_num_logits_np[0])
+        output.copy_event.synchronize()
+        count = int(output.num_sampled_tokens_np[0])
+        if not 1 <= count <= width:
+            raise RuntimeError(f"Invalid DFlex decode count {count} for {width} logits")
+        row = [count, *output.sampled_token_ids[0, :count].tolist()]
+        self.sampled_rows = [[width - count, *row]]
+        if self.inflight:
+            self._match_ssd_verification(batch, [row])
+
     def propose(
         self,
         input_batch,
