@@ -7,7 +7,7 @@ from typing import NamedTuple
 
 import torch
 from vllm.config import CompilationMode, CUDAGraphMode
-from vllm.v1.spec_decode.dflex_ssd import Successor
+from vllm.v1.spec_decode.dflex_ssd import CacheMatch
 
 from .process_ssd_ipc import DraftProcess
 from .split_ssd_speculator import SplitDFlexSSDSpeculator
@@ -39,8 +39,16 @@ class ProcessCandidates:
             return False
         return True
 
-    def candidates(self):
-        return [Successor(**row) for row in self.rows]
+    def lookup(self, proposal, committed):
+        cuts, matches = self.rows
+        accepted = len(committed) - 1
+        if committed[:-1] != proposal[:accepted]:
+            raise RuntimeError("DFlex verification disagrees with the scheduled proposal")
+        row = matches.get(f"{accepted}:{committed[-1]}")
+        if row is None:
+            reason = "wrong_token" if accepted in cuts else "wrong_cut"
+            return CacheMatch([], 0, reason), cuts
+        return CacheMatch(*row), cuts
 
 
 def child_engine_args(config):
@@ -169,6 +177,7 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
 
     def _submit_successors(self, batch, index, chain, start, end, deadline):
         seq = self.process.request("score", [batch.req_ids[index], asdict(chain)])
+        self.process.prefetch(seq, self.executor)
         return ProcessCandidates(self.process, seq)
 
     def observe_ssd_output(self, batch, output):

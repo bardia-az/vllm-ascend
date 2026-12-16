@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import Pipe
 from threading import Event
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.config.speculative import DFlexTreeConfig
+from vllm.v1.spec_decode.dflex_ssd import Successor, match_successor
 
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_ipc import DraftProcess, receive, send
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_speculator import (
@@ -16,7 +18,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_speculator import (
     ProcessDFlexSSDSpeculator,
     use_draft_graphs,
 )
-from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_worker import DraftSession
+from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_worker import DraftSession, prepare_matches
 from vllm_ascend.worker.v2.spec_decode.dflash.ssd_graph import SSDDraftGraphs
 from vllm_ascend.worker.v2.spec_decode.dflash.ssd_speculator import Chain
 
@@ -140,30 +142,102 @@ def test_failed_worker_reply_never_publishes_stale_tokens(process_step):
     assert not spec.pending and spec.draft_tokens.tolist() == [[99, 99, 99]]
 
 
-def test_expired_candidates_do_not_consume_next_blind_proposal():
-    target, worker = Pipe()
-    with target, worker:
-        process = object.__new__(DraftProcess)
-        process.sequence = 1
-        process.connection = target
-        assert not ProcessCandidates(process, 1).query()
-        assert receive(worker) == [2, "cancel", 1]
-        seq = process.request("step", ["request"], b"features")
-        assert receive(worker) == [seq, "step", ["request"]]
-        assert worker.recv_bytes() == b"features"
-        send(worker, [1, "ok", []])
-        send(worker, [seq, "ok", [[13, 42], None]])
-        assert process.result(seq, timeout=1) == [[13, 42], None]
+@pytest.mark.parametrize("width", range(1, 16))
+def test_prepared_matches_equal_serial_ranking_for_every_greedy_boundary(width):
+    proposal = list(range(1, width + 1))
+    for cut in range(width + 1):
+        # The first branch agrees through the entire proposal. Two others
+        # converge on the same suffix, with the higher score arriving last.
+        suffix = proposal[1:] + [40, 41]
+        branches = [
+            Successor(0, 1, suffix, [0.8] * len(suffix)),
+            Successor(cut, 40, [41, 42], [0.4, 0.5], [1.0, 2.0]),
+            Successor(cut, 40, [43, 44], [0.8, 0.5]),
+            Successor(cut, 40, [41, 42], [0.8, 0.5], [3.0, 4.0]),
+            Successor(cut, 50, [], []),
+            Successor(0, 1, proposal[1:cut] + [40, 45], [0.5] * (max(0, cut - 1) + 2)),
+        ]
+        for remaining, stops in ((64, set()), (64, {41}), (cut + 3, set())):
+            candidates = ProcessCandidates(None, 1)
+            candidates.rows = prepare_matches(proposal, branches, 15, remaining, stops)
+            for accepted in range(width + 1):
+                limit = min(15, remaining - accepted - 2)
+                if limit <= 0:
+                    continue  # The target handles terminal rounds before lookup.
+                for token in (40, 50, 60):
+                    committed = [*proposal[:accepted], token]
+                    match, cuts = candidates.lookup(proposal, committed)
+                    assert cuts == sorted({0, cut})
+                    assert match == match_successor(proposal, committed, branches, limit, stops)
 
 
-def test_failure_in_async_context_update_reaches_target():
+@pytest.fixture
+def draft_pipe():
     target, worker = Pipe()
-    with target, worker:
+    with ThreadPoolExecutor(max_workers=1) as executor, target, worker:
         process = object.__new__(DraftProcess)
+        process.sequence = 0
         process.connection = target
-        send(worker, [1, "error", "invalid context"])
-        with pytest.raises(RuntimeError, match="invalid context"):
-            process.result(2, timeout=1)
+        process._prefetched = None
+        yield process, worker, executor
+
+
+def test_score_reply_is_decoded_before_matching_and_preserves_offset_odds(process_step, draft_pipe):
+    spec, batch, _ = process_step
+    spec.process, worker, spec.executor = draft_pipe
+    spec.policy = SimpleNamespace(draft_process=True, log_rounds=True)
+    spec.capacity, spec.trace, spec.deadlines = 3, None, {}
+    chain = Chain(3, 8, [4, 7])
+    candidates = spec._submit_successors(batch, 0, chain, 0, 3, Event())
+    spec.inflight = {"r": (chain, candidates)}
+    seq, op, payload = receive(worker)
+    assert op == "score"
+    session = object.__new__(DraftSession)
+    session.request, session.length, session.stop_at, session.stops = "r", 8, 64, {9}
+    session.worker = SimpleNamespace(capacity=3)
+    session.graphs = Mock()
+    session.graphs.successors.return_value.candidates.return_value = [
+        Successor(0, 4, [5, 6, 9, 8], [0.5] * 4, [1.0, 2.0, 3.0, 4.0])
+    ]
+    send(worker, [seq, "ok", session.score(payload, Event())])
+    # A barrier on the same executor proves the pipe was drained before verification.
+    spec.executor.submit(lambda: None).result(timeout=2)
+    assert not spec.process.connection.poll()
+    spec._match_ssd_verification(batch, [[2, 4, 5]])
+    assert spec.outcomes == {"r": Chain(5, 10, [6, 9], [2.0, 3.0])}
+
+
+def test_expired_candidates_do_not_consume_next_blind_proposal(draft_pipe):
+    process, worker, executor = draft_pipe
+    process.sequence = 1
+    process.prefetch(1, executor)
+    assert not ProcessCandidates(process, 1).query()
+    assert receive(worker) == [2, "cancel", 1]
+    seq = process.request("step", ["request"], b"features")
+    assert receive(worker) == [seq, "step", ["request"]]
+    assert worker.recv_bytes() == b"features"
+    send(worker, [1, "ok", None])
+    send(worker, [seq, "ok", [[13, 42], None]])
+    assert process.result(seq, timeout=1) == [[13, 42], None]
+
+
+def test_terminal_score_cannot_supply_the_next_request(draft_pipe):
+    process, worker, executor = draft_pipe
+    process.prefetch(1, executor)
+    send(worker, [1, "ok", "expired"])
+    process.prefetch(2, executor)
+    send(worker, [2, "ok", "current"])
+    assert process.result(2, timeout=1) == "current"
+
+
+@pytest.mark.parametrize("prefetch", [True, False])
+def test_failure_in_async_context_update_reaches_target(draft_pipe, prefetch):
+    process, worker, executor = draft_pipe
+    if prefetch:
+        process.prefetch(2, executor)
+    send(worker, [1, "error", "invalid context"])
+    with pytest.raises(RuntimeError, match="invalid context"):
+        process.result(3, timeout=1)
 
 
 def test_draft_session_rejects_stale_prefix_before_writing_kv():

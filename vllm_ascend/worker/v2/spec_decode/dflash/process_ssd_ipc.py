@@ -26,6 +26,7 @@ class DraftProcess:
     def __init__(self, engine_args, device_index, cpu_cores, *, draft_graphs=False):
         self.connection, peer = Pipe()
         self.sequence = 0
+        self._prefetched = None
         device_var = current_platform.device_control_env_var
         visible = os.environ.get(device_var)
         selected = visible.split(",")[device_index] if visible else str(device_index)
@@ -62,7 +63,32 @@ class DraftProcess:
             self.connection.send_bytes(raw)
         return self.sequence
 
+    def prefetch(self, sequence, executor):
+        """Receive one score reply while the target verifies its proposal."""
+        if self._prefetched is not None:
+            # A terminal or discarded request may never have probed its reply.
+            self.result(self._prefetched[0])
+        self._prefetched = sequence, executor.submit(self._read_result, sequence)
+
     def result(self, sequence, timeout=None):
+        if self._prefetched is not None:
+            index, future = self._prefetched
+            if timeout == 0 and not future.done():
+                return None
+            # Only one reader may own the pipe. Even a cancelled score gets
+            # a reply, and worker failures must reach the next blocking read.
+            try:
+                value = future.result(timeout=timeout)
+            finally:
+                if future.done():
+                    self._prefetched = None
+            if index == sequence:
+                return value
+            if index > sequence:
+                raise RuntimeError(f"Unexpected SSD reply {index} while waiting for {sequence}")
+        return self._read_result(sequence, timeout)
+
+    def _read_result(self, sequence, timeout=None):
         """Skip results whose candidate lookup has already expired."""
         if timeout is None:
             timeout = envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS

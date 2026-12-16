@@ -498,17 +498,20 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
             if isinstance(candidates, Future):
                 completed = candidates.result() if candidates.done() else None
             if completed is not None and completed.ready.query():
-                branches = completed.candidates()
-                match = match_successor(chain.tokens, committed, branches, limit, stops, audit=row is not None)
+                if self.policy.draft_process:
+                    match, cuts = completed.lookup(chain.tokens, committed)
+                else:
+                    branches = completed.candidates()
+                    match = match_successor(chain.tokens, committed, branches, limit, stops, audit=row is not None)
+                    if self.policy.log_rounds:
+                        cuts = sorted({branch.cut for branch in branches})
+                    if row is not None:
+                        row.update(branch_profile(branches, count-1, match), winner_cut=match.cut,
+                                   winner=match.tokens, alternatives=match.alternatives)
                 hits, reason, winner_cut = match.hits, match.reason, match.cut
                 if match.tokens:
                     self.outcomes[req] = Chain(committed[-1], chain.position + count, match.tokens, match.log_odds)
                     self.profile_mark("hit_lookup")
-                if self.policy.log_rounds:
-                    cuts = sorted({branch.cut for branch in branches})
-                if row is not None:
-                    row.update(branch_profile(branches, count-1, match), winner_cut=winner_cut,
-                               winner=match.tokens, alternatives=match.alternatives)
             elif row is not None and candidates is not None:
                 self.trace.late[req] = candidates, chain, committed, limit, stops
             if row is not None:

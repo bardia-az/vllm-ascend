@@ -3,18 +3,41 @@
 
 import os
 import sys
-from dataclasses import asdict
 from multiprocessing.connection import Connection
 from threading import Event
 from types import SimpleNamespace
 
 import torch
 from vllm.forward_context import isolated_forward_context
+from vllm.v1.spec_decode.dflex_ssd import match_successor
 from vllm.v1.worker.workspace import use_workspace_lane
 
 from .process_ssd_ipc import receive, send
 from .split_ssd_speculator import DraftPages
 from .ssd_speculator import Chain
+
+
+def prepare_matches(proposal, branches, capacity, remaining, stops):
+    """Rank branches for each reachable greedy rejection or full-block bonus."""
+    groups = {}
+    cuts = set()
+    for branch in branches:
+        cuts.add(branch.cut)
+        # The correction can repeat the original token. Walk through any
+        # additional accepted tokens to find the actual verifier boundary.
+        for accepted, token in enumerate((branch.correction, *branch.tokens), branch.cut):
+            if accepted == len(proposal) or token != proposal[accepted]:
+                groups.setdefault((accepted, token), []).append(branch)
+                break
+
+    matches = {}
+    for (accepted, token), rows in groups.items():
+        committed = [*proposal[:accepted], token]
+        limit = min(capacity, remaining - len(committed) - 1)
+        match = match_successor(proposal, committed, rows, limit, stops)
+        # JSON object keys must be strings. Keep the scores on this worker.
+        matches[f"{accepted}:{token}"] = [match.tokens, match.hits, match.reason, match.cut, match.log_odds]
+    return sorted(cuts), matches
 
 
 class DraftSession:
@@ -61,10 +84,11 @@ class DraftSession:
         hidden = w.model.combine_hidden_states(features) if combine else features
         w.model.precompute_and_store_context_kv(hidden, pos, layer_slots)
         self.length = end
+        self.stop_at, self.stops = stop_at, set(stops)
         if blind:
             if self.graphs is not None:
-                return self.graphs.fresh(anchor, end, stop_at, set(stops))
-            (proposal,) = w._draft_misses([(0, anchor, end, self.pages, stop_at, set(stops))])
+                return self.graphs.fresh(anchor, end, stop_at, self.stops)
+            (proposal,) = w._draft_misses([(0, anchor, end, self.pages, stop_at, self.stops)])
             return proposal
         return None
 
@@ -80,7 +104,11 @@ class DraftSession:
         if batch is None:
             return None
         batch.ready.synchronize()
-        return [asdict(candidate) for candidate in batch.candidates()]
+        if deadline.is_set():
+            return None
+        return prepare_matches(
+            chain.tokens, batch.candidates(), self.worker.capacity, self.stop_at - chain.position, self.stops
+        )
 
 
 def serve(wrapper, connection, draft_graphs):
