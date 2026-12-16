@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from multiprocessing import Pipe
 from threading import Event
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ def process_step():
     spec.terminal, spec.outcomes, spec.pending = set(), {}, {}
     spec.sampled_rows = [[2, 2, 4, 5]]
     spec.num_speculative_steps = 3
+    spec._feature_buffer = None
     spec.draft_tokens = torch.full((1, 3), 99)
     batch = SimpleNamespace(
         req_ids=["r"], query_start_loc_np=[0, 4], num_computed_tokens_np=[8], prefill_len_np=[8]
@@ -83,6 +85,55 @@ def test_invalid_decode_count_never_reaches_matching(process_step, count):
     with pytest.raises(RuntimeError, match="Invalid DFlex decode count"):
         spec.observe_ssd_output(batch, output)
     spec.process.request.assert_not_called()
+
+
+@pytest.mark.parametrize("auxiliary", [False, True])
+def test_staged_decode_sends_only_current_prefix_after_output_event(process_step, monkeypatch, auxiliary):
+    spec, batch, features = process_step
+    spec.inflight = {}
+    stream = Mock()
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: "producer")
+    monkeypatch.setattr(torch.npu, "stream", lambda s: nullcontext())
+    # Use CPU storage here. Simulate delayed visibility at the output event.
+    spec._feature_buffer = torch.empty((4, 4 if auxiliary else 2), dtype=torch.bfloat16)
+    for width, count in [(4, 4), (2, 1), (3, 2)]:
+        batch.query_start_loc_np = [4 - width, 4]
+        batch.cu_num_logits_np = [0, width]
+        source = features + width
+        aux = [source, source + 10] if auxiliary else None
+        staged = spec.stage_ssd_features(batch, source, aux, stream)
+        stream.wait_stream.assert_called_once_with("producer")
+        stream.reset_mock()
+        assert staged.data_ptr() == spec._feature_buffer.data_ptr() and len(staged) == width
+        ready = staged.clone()
+        staged.zero_()
+        source.zero_()
+        output = SimpleNamespace(
+            copy_event=Mock(), num_sampled_tokens_np=[count], sampled_token_ids=np.array([[1, 2, 3, 4]])
+        )
+        output.copy_event.synchronize.side_effect = lambda: staged.copy_(ready)
+        spec.observe_ssd_output(batch, output)
+        spec.submit_step(batch, source, aux, staged)
+        expected = (features + width)[4 - width : 4 - width + count]
+        if auxiliary:
+            expected = torch.cat([expected, expected + 10], dim=1)
+        _, payload, raw = spec.process.request.call_args.args
+        assert payload[2:5] == [8 + count, expected.shape[1], auxiliary]
+        assert bytes(raw) == expected.view(torch.uint8).numpy().tobytes()
+
+
+@pytest.mark.parametrize("case", ["ineligible", "terminal", "oversize"])
+def test_skip_staging_outside_ordinary_decode(process_step, case):
+    spec, batch, features = process_step
+    if case == "ineligible":
+        spec.requests.clear()
+    elif case == "terminal":
+        spec.terminal.add("r")
+    else:
+        batch.query_start_loc_np = [0, 5]
+    stream = Mock()
+    assert spec.stage_ssd_features(batch, features, None, stream) is None
+    stream.wait_stream.assert_not_called()
 
 
 @pytest.mark.parametrize("case", ["miss", "hit", "wrong_anchor", "wrong_position"])

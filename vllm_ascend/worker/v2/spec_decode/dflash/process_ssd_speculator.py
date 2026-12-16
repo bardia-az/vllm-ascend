@@ -153,6 +153,7 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         super().__init__(config, device)
         self.process = None
         self.sampled_rows = []
+        self._feature_buffer: torch.Tensor | None = None
 
     def set_attn(self, *args, **kwargs):
         super().set_attn(*args, **kwargs)
@@ -179,6 +180,36 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         seq = self.process.request("score", [batch.req_ids[index], asdict(chain)])
         self.process.prefetch(seq, self.executor)
         return ProcessCandidates(self.process, seq)
+
+    @staticmethod
+    def _pack_step_features(sources, start, end):
+        features = SplitDFlexSSDSpeculator._pack_features(sources, [(start, end)])
+        if features.dtype != torch.bfloat16:
+            raise ValueError("DFlex draft process expects BF16 target features")
+        return features
+
+    def stage_ssd_features(self, batch, last_hidden_states, aux_hidden_states, copy_stream):
+        """Copy this decode's scheduled rows before the sampler selects a prefix."""
+        (req,) = batch.req_ids
+        if req not in self.requests or req in self.terminal:
+            return None
+        start, end = map(int, batch.query_start_loc_np[:2])
+        capacity = self.num_speculative_steps + 1
+        if not 0 < end - start <= capacity:
+            return None
+
+        # AsyncOutput records its event later on this same stream. The runner
+        # keeps the source tensors alive until observe_ssd_output waits on it.
+        copy_stream.wait_stream(torch.npu.current_stream())
+        with torch.npu.stream(copy_stream):
+            features = self._pack_step_features(aux_hidden_states or [last_hidden_states], start, end)
+            if self._feature_buffer is None or self._feature_buffer.shape[1] != features.shape[1]:
+                self._feature_buffer = torch.empty(
+                    (capacity, features.shape[1]), dtype=features.dtype, device="cpu", pin_memory=True
+                )
+            staged = self._feature_buffer[: end - start]
+            staged.copy_(features, non_blocking=True)
+        return staged
 
     def observe_ssd_output(self, batch, output):
         """Match a single decode from the standard output copy before postprocessing."""
@@ -222,7 +253,7 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             )
         return self.finish_step(self.submit_step(input_batch, last_hidden_states, aux_hidden_states))
 
-    def submit_step(self, input_batch, last_hidden_states, aux_hidden_states) -> DraftStep:
+    def submit_step(self, input_batch, last_hidden_states, aux_hidden_states, staged_features=None) -> DraftStep:
         """Send committed features once. Only a fresh draft needs a reply."""
         (req,) = input_batch.req_ids
         if req not in self.requests or req in self.terminal:
@@ -246,10 +277,13 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         blind = can_propose and hit is None
         if end <= start:
             raise RuntimeError("DFlex draft process received an empty committed feature range")
-        features = SplitDFlexSSDSpeculator._pack_features(aux_hidden_states or [last_hidden_states], [(start, end)])
-        if features.dtype != torch.bfloat16:
-            raise ValueError("DFlex draft process expects BF16 target features")
-        raw = memoryview(features.contiguous().cpu().view(torch.uint8).numpy()).cast("B")
+        if staged_features is None:
+            features = self._pack_step_features(aux_hidden_states or [last_hidden_states], start, end)
+            features = features.contiguous().cpu()
+        else:
+            # The pipe consumes these bytes synchronously before the next decode.
+            features = staged_features[: end - start]
+        raw = memoryview(features.view(torch.uint8).numpy()).cast("B")
         seq = self.process.request(
             "step",
             [req, old, position, features.shape[1], bool(aux_hidden_states), anchor, stop_at, sorted(stops), blind],
