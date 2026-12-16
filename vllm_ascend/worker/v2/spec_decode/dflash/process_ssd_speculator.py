@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 import torch
 from vllm.config import CompilationMode, CUDAGraphMode
+from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.spec_decode.dflex_ssd import CacheMatch
 
 from .process_ssd_ipc import DraftProcess
@@ -154,6 +155,9 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         self.process = None
         self.sampled_rows = []
         self._feature_buffer: torch.Tensor | None = None
+        self._proposal_buffer = torch.empty_like(self.draft_tokens, device="cpu", pin_memory=True)
+        self._proposal_row = self._proposal_buffer.numpy()[0]
+        self._proposal_copied = None
 
     def set_attn(self, *args, **kwargs):
         super().set_attn(*args, **kwargs)
@@ -301,3 +305,22 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         if hit is not None:
             self.pending[req] = hit
         return self._publish_paths([req], [hit.tokens if hit else []])
+
+    def _publish_paths(self, reqs, paths):
+        """Upload one padded row while keeping the scheduler's exact token list."""
+        (path,) = paths
+        count = len(path)
+        if count > self.num_speculative_steps:
+            raise ValueError("DFlex proposal exceeds the configured draft width")
+        if self._proposal_copied is None:
+            self._proposal_copied = torch.npu.Event()
+        else:
+            # The previous nonblocking upload must release its source before
+            # the CPU writes another proposal, even across request boundaries.
+            self._proposal_copied.synchronize()
+        self._proposal_row[:count] = path
+        self._proposal_row[count:] = 0
+        self.draft_tokens.copy_(self._proposal_buffer, non_blocking=True)
+        self._proposal_copied.record()
+        self.scheduled_trees = DraftTokenIds(list(reqs), paths)
+        return self.draft_tokens

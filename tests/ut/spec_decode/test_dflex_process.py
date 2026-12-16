@@ -15,6 +15,7 @@ from vllm.v1.spec_decode.dflex_ssd import Successor, match_successor
 
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_ipc import DraftProcess, receive, send
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_speculator import (
+    DraftStep,
     ProcessCandidates,
     ProcessDFlexSSDSpeculator,
     use_draft_graphs,
@@ -35,6 +36,9 @@ def process_step():
     spec.num_speculative_steps = 3
     spec._feature_buffer = None
     spec.draft_tokens = torch.full((1, 3), 99)
+    spec._proposal_buffer = torch.empty_like(spec.draft_tokens)
+    spec._proposal_row = spec._proposal_buffer.numpy()[0]
+    spec._proposal_copied = Mock()
     batch = SimpleNamespace(
         req_ids=["r"], query_start_loc_np=[0, 4], num_computed_tokens_np=[8], prefill_len_np=[8]
     )
@@ -157,6 +161,38 @@ def test_submit_sends_only_committed_features_and_finish_publishes_once(process_
         spec.process.result.assert_not_called()
     else:
         spec.process.result.assert_called_once_with(7)
+
+
+def test_publish_reuses_storage_only_after_previous_upload(process_step, monkeypatch):
+    spec, _, _ = process_step
+    spec._proposal_copied = None
+    copied = Mock()
+    monkeypatch.setattr(torch.npu, "Event", Mock(return_value=copied))
+    previous = []
+    copied.synchronize.side_effect = lambda: previous.append(spec._proposal_buffer.tolist())
+    host = spec._proposal_buffer
+    device = spec.draft_tokens
+    scheduled = []
+    for req, path in [("r", [0, 4, 5]), ("r", [6]), ("r", []), ("s", [7, 0])]:
+        step = DraftStep(req, Chain(1, 8, path) if path else None)
+        tokens = spec.finish_step(step)
+        assert spec._proposal_buffer is host and tokens is device
+        assert tokens.tolist() == [path + [0] * (3 - len(path))]
+        scheduled.append(spec.scheduled_trees)
+    assert previous == [[[0, 4, 5]], [[6, 0, 0]], [[0, 0, 0]]]
+    assert copied.record.call_count == 4
+    assert [s.req_ids for s in scheduled] == [["r"], ["r"], ["r"], ["s"]]
+    assert [s.draft_token_ids for s in scheduled] == [[[0, 4, 5]], [[6]], [[]], [[7, 0]]]
+
+
+def test_oversized_proposal_does_not_overwrite_published_tokens(process_step):
+    spec, _, _ = process_step
+    spec.finish_step(DraftStep("r", Chain(1, 8, [3])))
+    previous = spec.scheduled_trees
+    with pytest.raises(ValueError, match="draft width"):
+        spec._publish_paths(["r"], [[1, 2, 3, 4]])
+    assert spec.scheduled_trees is previous
+    assert spec.draft_tokens.tolist() == [[3, 0, 0]]
 
 
 @pytest.mark.parametrize("case", ["terminal", "ineligible", "stop", "budget"])
