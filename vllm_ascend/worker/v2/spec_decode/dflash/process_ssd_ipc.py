@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import Pipe
 
 from vllm import envs
@@ -22,11 +23,22 @@ def receive(connection):
     return json.loads(connection.recv_bytes())
 
 
+class PreparedScore:
+    """Encode the invariant part of a score command before the winner is known."""
+
+    def __init__(self, req, chain):
+        self.req = req
+        self.chain = chain
+        self.encoded = json.dumps([req, vars(chain)], separators=(",", ":")).encode()
+
+
 class DraftProcess:
     def __init__(self, engine_args, device_index, cpu_cores, *, draft_graphs=False):
         self.connection, peer = Pipe()
         self.sequence = 0
         self._prefetched = None
+        self._sending = None
+        self._sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dflex-send")
         device_var = current_platform.device_control_env_var
         visible = os.environ.get(device_var)
         selected = visible.split(",")[device_index] if visible else str(device_index)
@@ -56,11 +68,32 @@ class DraftProcess:
             self._reap()
             raise
 
-    def request(self, operation, payload=None, raw=None):
-        self.sequence += 1
-        send(self.connection, [self.sequence, operation, payload])
+    def _write(self, sequence, operation, payload, raw):
+        if operation == "score" and isinstance(payload, PreparedScore):
+            # Assign the sequence only on the ordered channel, after the hit step.
+            self.connection.send_bytes(b'[%d,"score",%s]' % (sequence, payload.encoded))
+        else:
+            send(self.connection, [sequence, operation, payload])
         if raw is not None:
             self.connection.send_bytes(raw)
+
+    def _finish_send(self):
+        # One producer owns the sequence counter. Never interleave another
+        # command between the step header and the raw feature frame.
+        if self._sending is not None:
+            self._sending.result(timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)
+            self._sending = None
+
+    def send_context(self, payload, raw):
+        """Queue one hit update. Its next score, cancel or shutdown fences the write."""
+        self._finish_send()
+        self.sequence += 1
+        self._sending = self._sender.submit(self._write, self.sequence, "step", payload, raw)
+
+    def request(self, operation, payload=None, raw=None):
+        self._finish_send()
+        self.sequence += 1
+        self._write(self.sequence, operation, payload, raw)
         return self.sequence
 
     def prefetch(self, sequence, executor):
@@ -69,6 +102,15 @@ class DraftProcess:
             # A terminal or discarded request may never have probed its reply.
             self.result(self._prefetched[0])
         self._prefetched = sequence, executor.submit(self._read_result, sequence)
+
+    def peek(self, sequence):
+        """Inspect an already decoded score without consuming it or cancelling a late one."""
+        if self._prefetched is None:
+            return None
+        index, future = self._prefetched
+        if index != sequence or not future.done():
+            return None
+        return future.result()
 
     def result(self, sequence, timeout=None):
         if self._prefetched is not None:
@@ -129,6 +171,9 @@ class DraftProcess:
             self.result(seq)
             acknowledged = True
         finally:
-            self._reap(acknowledged=acknowledged)
+            try:
+                self._reap(acknowledged=acknowledged)
+            finally:
+                self._sender.shutdown(wait=True)
         if self.process.returncode:
             raise RuntimeError(f"SSD draft process exited with status {self.process.returncode}")

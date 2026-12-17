@@ -13,6 +13,7 @@ from vllm.v1.spec_decode.dflex_ssd import CacheMatch
 from .process_ssd_ipc import DraftProcess
 from .split_ssd_speculator import SplitDFlexSSDSpeculator
 from .ssd_speculator import Chain, DFlexSSDSpeculator
+from .ssd_verification import PreparedBatch
 
 
 class DraftStep(NamedTuple):
@@ -130,6 +131,7 @@ def use_draft_graphs(config):
 
 class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
     observe_ssd_verification = SplitDFlexSSDSpeculator.observe_ssd_verification
+    verification_inputs = None
 
     def __init__(self, config, device):
         if config.scheduler_config.max_num_seqs != 1 or config.cache_config.enable_prefix_caching:
@@ -156,6 +158,7 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         self.process = None
         self.sampled_rows = []
         self._feature_buffer: torch.Tensor | None = None
+        self._spare_features: torch.Tensor | None = None
         self._proposal_buffer = torch.empty_like(self.draft_tokens, device="cpu", pin_memory=True)
         self._proposal_row = self._proposal_buffer.numpy()[0]
         self._proposal_copied = None
@@ -184,6 +187,8 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             super().shutdown_pipeline()
 
     def discard_request(self, req_id):
+        if self.verification_inputs is not None:
+            self.verification_inputs.clear()
         step = self._deferred_step
         if step is not None and step.req == req_id:
             self._deferred_step = None
@@ -192,8 +197,16 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         super().discard_request(req_id)
 
     def _submit_successors(self, batch, index, chain, start, end, deadline):
-        seq = self.process.request("score", [batch.req_ids[index], asdict(chain)])
+        req = batch.req_ids[index]
+        score = batch.ssd_score if isinstance(batch, PreparedBatch) else None
+        if score is None or score.req != req or score.chain != chain:
+            score = [req, asdict(chain)]
+        seq = self.process.request("score", score)
         self.process.prefetch(seq, self.executor)
+        if self.verification_inputs is not None:
+            # Order private slot lookahead after this step's block table writes
+            # and past use of the staging area, but before target replay.
+            self.side.wait_stream(torch.npu.current_stream())
         return ProcessCandidates(self.process, seq)
 
     @staticmethod
@@ -235,6 +248,9 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         # Decode rejects one position per unconsumed logit, including the
         # bonus position in the width. Short proposals use their actual width.
         width = int(batch.cu_num_logits_np[1] - batch.cu_num_logits_np[0])
+        if self.verification_inputs is not None and req in self.inflight:
+            _, candidates = self.inflight[req]
+            self.verification_inputs.stage(batch, self.process.peek(candidates.seq))
         output.copy_event.synchronize()
         count = int(output.num_sampled_tokens_np[0])
         if not 1 <= count <= width:
@@ -296,7 +312,7 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             features = self._pack_step_features(aux_hidden_states or [last_hidden_states], start, end)
             features = features.contiguous().cpu()
         else:
-            # The pipe consumes these bytes synchronously before the next decode.
+            # The output event has made this pinned prefix visible to the host.
             features = staged_features[: end - start]
         raw = memoryview(features.view(torch.uint8).numpy()).cast("B")
         # Only ordinary split decode supplies staged features. Prefill, hits
@@ -307,11 +323,23 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             and position + 1 + self.num_speculative_steps <= self.max_model_len
         )
         payload = [req, old, position, features.shape[1], bool(aux_hidden_states), anchor, stop_at, sorted(stops)]
+        if hit is not None and staged_features is not None and self.verification_inputs is not None:
+            # Keep the sender's pinned storage out of the next D2H copy. The
+            # ordered channel drains it before a second update can be queued.
+            self.process.send_context([*payload, False, False], raw)
+            self._feature_buffer, self._spare_features = self._spare_features, self._feature_buffer
+            return DraftStep(req, hit)
         seq = self.process.request("step", [*payload, blind, defer], raw)
         return DraftStep(req, hit, seq if blind else None, anchor, position, defer)
 
     def finish_step(self, step: DraftStep) -> torch.Tensor:
         """Reserve a fixed-width miss or publish a proposal immediately."""
+        if self.verification_inputs is not None:
+            prepared = self.verification_inputs.select(step.req, step.hit)
+            if prepared is not None and step.hit is not None:
+                self.pending[step.req] = step.hit
+                self.scheduled_trees = DraftTokenIds([step.req], [step.hit.tokens])
+                return prepared
         if step.defer:
             if self._deferred_step is not None:
                 raise RuntimeError("Unconsumed DFlex draft reply")
@@ -327,7 +355,25 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             self.pending[step.req] = hit
         return self._publish_paths([step.req], [hit.tokens if hit else []])
 
+    def prepare_staged_verification(self, batch: PreparedBatch):
+        """Launch worker scoring once the actual schedule has validated this hit."""
+        if (
+            batch.successors_submitted
+            or batch.ssd_score is None
+            or self._deferred_step is not None
+            or self.policy.profile_ssd_rounds
+            or self.inflight
+            or self.pending.get(batch.req_ids[0]) != batch.ssd_score.chain
+        ):
+            return
+        # Process SSD scoring needs only the chain and the ordered context
+        # update. The target can build attention while the child scores it.
+        super().prepare_tree_verification(batch, None)
+        batch.successors_submitted = True
+
     def prepare_tree_verification(self, batch, metadata):
+        if isinstance(batch, PreparedBatch) and batch.successors_submitted:
+            return
         step = self._deferred_step
         if step is not None:
             self._complete_deferred_step(step, batch)

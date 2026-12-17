@@ -220,7 +220,6 @@ class AscendModelState(DefaultModelState):
                 not self.kvpp_is_dummy_run
                 and bool(np.any(history_batch.num_computed_tokens_np[: history_batch.num_reqs] > 0))
             )
-        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
         offload_req_ids = getattr(self, "_offload_req_ids", None)
         offload_token_to_req = getattr(self, "_offload_token_to_req", None)
         if offload_req_ids is not None:
@@ -268,8 +267,6 @@ class AscendModelState(DefaultModelState):
                     block_size=self.vllm_config.cache_config.block_size,
                     block_table=block_tables[0],
                 )
-        is_prefilling = torch.from_numpy(input_batch.is_prefilling_np)
-        max_query_len = input_batch.num_scheduled_tokens.max().item()
         pcp_context = (
             self.pcp_manager.build_attention_context(input_batch, block_tables, slot_mappings)
             if self.pcp_manager is not None
@@ -281,6 +278,31 @@ class AscendModelState(DefaultModelState):
         self.slot_mappings = slot_mappings
         self.kv_cache_config = kv_cache_config
         self.pcp_context = pcp_context
+        staged = getattr(input_batch, "ssd_attention", None)
+        if (
+            staged is not None
+            and type(self) is AscendModelState
+            and self.device_metadata is None
+            and self.pcp_manager is None
+            and offload_req_ids is None
+            and request_states is None
+            and not for_capture
+            and cudagraph_mode == CUDAGraphMode.FULL
+            and num_actual_reqs == num_reqs == 1
+            and num_actual_tokens == num_input_tokens == staged.metadata.max_query_len
+            and len(attn_groups) == len(block_tables) == 1
+            and len(attn_groups[0]) == 1
+            and attn_groups[0][0] is staged.group
+            and staged.group.get_metadata_builder(0) is staged.builder
+        ):
+            # Only these references depend on the scheduler's final KV layout.
+            staged.metadata.block_tables = block_tables[0]
+            staged.metadata.slot_mapping = slot_mappings[0, :num_actual_tokens]
+            self.attn_metadata = staged.layers
+            return self.attn_metadata
+        query_start_loc_cpu = torch.from_numpy(input_batch.query_start_loc_np)
+        is_prefilling = torch.from_numpy(input_batch.is_prefilling_np)
+        max_query_len = input_batch.num_scheduled_tokens.max().item()
         build_metadata: Callable[..., Any] = build_attn_metadata
         if self.device_metadata is not None:
             build_metadata = partial(self.device_metadata.run_build, build_attn_metadata)

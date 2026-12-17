@@ -13,7 +13,7 @@ from vllm.config import CUDAGraphMode
 from vllm.config.speculative import DFlexTreeConfig
 from vllm.v1.spec_decode.dflex_ssd import Successor, match_successor
 
-from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_ipc import DraftProcess, receive, send
+from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_ipc import DraftProcess, PreparedScore, receive, send
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_speculator import (
     DraftStep,
     ProcessCandidates,
@@ -35,7 +35,7 @@ def process_step():
     spec.sampled_rows = [[2, 2, 4, 5]]
     spec.num_speculative_steps = 3
     spec.max_model_len, spec.vocab_size = 64, 100
-    spec._feature_buffer = None
+    spec._feature_buffer = spec._spare_features = None
     spec.draft_tokens = torch.full((1, 3), 99)
     spec._draft_placeholders = torch.full_like(spec.draft_tokens, -1)
     spec._deferred_step = None
@@ -359,8 +359,41 @@ def draft_pipe():
         process = object.__new__(DraftProcess)
         process.sequence = 0
         process.connection = target
-        process._prefetched = None
-        yield process, worker, executor
+        process._prefetched = process._sending = None
+        with ThreadPoolExecutor(max_workers=1) as process._sender:
+            yield process, worker, executor
+
+
+def test_hit_send_releases_runner_and_orders_frames(process_step, draft_pipe):
+    spec, batch, features = process_step
+    process, worker, _ = draft_pipe
+    spec.process = process
+    spec.verification_inputs = Mock()
+    spec.outcomes["r"] = Chain(5, 10, [6])
+    spec._feature_buffer = features
+    spare = spec._spare_features = torch.empty_like(features)
+    gate = Event()
+    process._sender.submit(gate.wait, 2)
+    try:
+        step = spec.submit_step(batch, features, None, features)
+        assert step.hit.tokens == [6] and not worker.poll()
+        assert spec._feature_buffer is spare
+        spare.zero_()
+    finally:
+        gate.set()
+    assert process.request("score", PreparedScore("r", step.hit)) == 2
+    assert receive(worker) == [1, "step", ["r", 8, 10, 2, False, 5, 64, [9], False, False]]
+    assert worker.recv_bytes() == features[:2].view(torch.uint8).numpy().tobytes()
+    assert receive(worker) == [2, "score", ["r", vars(step.hit)]]
+
+
+def test_failed_send_stops_next_command(draft_pipe):
+    process, worker, _ = draft_pipe
+    process._write = Mock(side_effect=BrokenPipeError("feature frame"))
+    process.send_context([], b"features")
+    with pytest.raises(BrokenPipeError, match="feature frame"):
+        process.request("score")
+    assert not worker.poll() and process.sequence == 1
 
 
 def test_score_reply_is_decoded_before_matching_and_preserves_offset_odds(process_step, draft_pipe):
@@ -385,7 +418,10 @@ def test_score_reply_is_decoded_before_matching_and_preserves_offset_odds(proces
     # A barrier on the same executor proves the pipe was drained before verification.
     spec.executor.submit(lambda: None).result(timeout=2)
     assert not spec.process.connection.poll()
+    assert spec.process.peek(seq + 1) is None
+    assert spec.process.peek(seq)[1]["1:5"][0] == [6, 9]
     spec._match_ssd_verification(batch, [[2, 4, 5]])
+    assert spec.process.peek(seq) is None
     assert spec.outcomes == {"r": Chain(5, 10, [6, 9], [2.0, 3.0])}
 
 
@@ -393,6 +429,8 @@ def test_expired_candidates_do_not_consume_next_blind_proposal(draft_pipe):
     process, worker, executor = draft_pipe
     process.sequence = 1
     process.prefetch(1, executor)
+    assert process.peek(1) is None
+    assert not worker.poll()
     assert not ProcessCandidates(process, 1).query()
     assert receive(worker) == [2, "cancel", 1]
     seq = process.request("step", ["request"], b"features")
