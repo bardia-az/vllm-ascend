@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import torch
 from vllm.forward_context import isolated_forward_context
 from vllm.v1.spec_decode.dflex_ssd import match_successor
+from vllm.v1.spec_decode.dflex_tree import truncate_at_stop
 from vllm.v1.worker.workspace import use_workspace_lane
 
 from .process_ssd_ipc import receive, send
@@ -44,6 +45,7 @@ class DraftSession:
     def __init__(self, worker, *, draft_graphs=False):
         self.worker = worker
         self.graphs = None
+        self.fixed_width = False
         self.request = None
         self.length = 0
         self.pages = DraftPages({})
@@ -69,7 +71,7 @@ class DraftSession:
                     self.graphs = SSDDraftGraphs(worker, self.pages)
 
     def step(self, payload, raw):
-        req, old, end, cols, combine, anchor, stop_at, stops, blind = payload
+        req, old, end, cols, combine, anchor, stop_at, stops, blind, fixed_width = payload
         if old == 0:
             self.request, self.length = req, 0
         if req != self.request or old != self.length or not old < end <= self.worker.max_model_len:
@@ -85,10 +87,15 @@ class DraftSession:
         w.model.precompute_and_store_context_kv(hidden, pos, layer_slots)
         self.length = end
         self.stop_at, self.stops = stop_at, set(stops)
+        self.fixed_width = fixed_width
         if blind:
+            # A predicted stop is tentative. Return the entire block for the
+            # target to verify, retaining the actual limits for SSD scoring.
+            draft_end = end + 1 + w.num_speculative_steps if fixed_width else stop_at
+            draft_stops = set() if fixed_width else self.stops
             if self.graphs is not None:
-                return self.graphs.fresh(anchor, end, stop_at, self.stops)
-            (proposal,) = w._draft_misses([(0, anchor, end, self.pages, stop_at, self.stops)])
+                return self.graphs.fresh(anchor, end, draft_end, draft_stops)
+            (proposal,) = w._draft_misses([(0, anchor, end, self.pages, draft_end, draft_stops)])
             return proposal
         return None
 
@@ -97,6 +104,12 @@ class DraftSession:
         chain = Chain(**values)
         if req != self.request or chain.position != self.length:
             raise RuntimeError("DFlex successor scoring received stale draft context")
+        if self.fixed_width:
+            # Preserve the original branch ranking if the target rejects a
+            # predicted stop or an earlier token. A committed stop terminates.
+            chain.tokens = truncate_at_stop(chain.tokens[: self.stop_at - chain.position - 1], self.stops)
+            if chain.log_odds is not None:
+                chain.log_odds = chain.log_odds[: len(chain.tokens)]
         if self.graphs is not None:
             batch = self.graphs.successors(chain, deadline)
         else:

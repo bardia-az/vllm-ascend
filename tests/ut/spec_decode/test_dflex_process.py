@@ -34,8 +34,11 @@ def process_step():
     spec.terminal, spec.outcomes, spec.pending = set(), {}, {}
     spec.sampled_rows = [[2, 2, 4, 5]]
     spec.num_speculative_steps = 3
+    spec.max_model_len, spec.vocab_size = 64, 100
     spec._feature_buffer = None
     spec.draft_tokens = torch.full((1, 3), 99)
+    spec._draft_placeholders = torch.full_like(spec.draft_tokens, -1)
+    spec._deferred_step = None
     spec._proposal_buffer = torch.empty_like(spec.draft_tokens)
     spec._proposal_row = spec._proposal_buffer.numpy()[0]
     spec._proposal_copied = Mock()
@@ -150,7 +153,7 @@ def test_submit_sends_only_committed_features_and_finish_publishes_once(process_
     spec.process.result.assert_not_called()
     assert not spec.pending and spec.draft_tokens.tolist() == [[99, 99, 99]]
     op, payload, raw = spec.process.request.call_args.args
-    assert op == "step" and payload == ["r", 8, 10, 4, True, 5, 64, [9], case != "hit"]
+    assert op == "step" and payload == ["r", 8, 10, 4, True, 5, 64, [9], case != "hit", False]
     assert bytes(raw) == torch.cat([features[:2]] * 2, dim=1).view(torch.uint8).numpy().tobytes()
     path = [6] if case == "hit" else [7, 9]
     assert spec.finish_step(step).tolist() == [path + [0] * (3 - len(path))]
@@ -161,6 +164,97 @@ def test_submit_sends_only_committed_features_and_finish_publishes_once(process_
         spec.process.result.assert_not_called()
     else:
         spec.process.result.assert_called_once_with(7)
+
+
+@pytest.fixture
+def deferred_miss(process_step):
+    spec, batch, features = process_step
+    spec.policy = SimpleNamespace(profile_ssd_rounds=False, draft_process=True, log_rounds=False)
+    spec.pending_update = spec.handoff_profile = spec.trace = None
+    spec.inflight, spec.deadlines, spec.repair_coverage = {}, {}, {}
+    spec.submissions, spec.cached_proposals = [], set()
+    spec.capacity = 3
+    spec._submit_successors = Mock()
+    step = spec.submit_step(batch, features, None, features)
+    assert spec.process.request.call_args.args[1][-2:] == [True, True]
+    assert spec.finish_step(step).tolist() == [[-1, -1, -1]]
+    assert spec.scheduled_trees.draft_token_ids == [[-1, -1, -1]]
+    spec.process.result.assert_not_called()
+    batch.num_computed_tokens_np = [10]
+    batch.num_draft_tokens, batch.num_draft_tokens_per_req = 3, [3]
+    batch.input_ids = torch.tensor([5, -1, -1, -1, 88], dtype=torch.int32)
+    spec.process.result.return_value = ([7, 9, 0], None)
+    return spec, batch
+
+
+@pytest.mark.parametrize("width", range(4))
+def test_fill_only_scheduled_draft_slots_before_verification(deferred_miss, width):
+    spec, batch = deferred_miss
+    batch.num_draft_tokens, batch.num_draft_tokens_per_req = width, [width]
+    batch.query_start_loc_np = [0, width + 1]
+    reserved = spec.scheduled_trees
+    spec.prepare_tree_verification(batch, None)
+    spec.process.result.assert_called_once_with(7)
+    assert reserved.draft_token_ids == [[-1, -1, -1]]
+    assert spec._deferred_step is None
+    path = [7, 9, 0][:width]
+    assert batch.input_ids.tolist() == [5, *path, *([-1] * (3 - width)), 88]
+    if width:
+        assert spec.inflight["r"][0] == Chain(5, 10, path)
+        assert spec._submit_successors.call_args.args[2] == Chain(5, 10, path)
+    else:
+        spec._submit_successors.assert_not_called()
+        assert not spec.pending
+
+
+@pytest.mark.parametrize("committed, ends", [([7, 9, 0], True), ([7, 8], False), ([6], False)])
+def test_only_verified_stop_finishes_a_deferred_miss(deferred_miss, committed, ends):
+    spec, batch = deferred_miss
+    spec.prepare_tree_verification(batch, None)
+    spec.inflight["r"][1].ready.query.return_value = False
+    spec._match_ssd_verification(batch, [[len(committed), *committed]])
+    assert ("r" in spec.terminal) == ends
+    assert not spec.inflight
+
+
+@pytest.mark.parametrize("case", ["request", "position", "width", "short", "placeholder", "worker"])
+def test_deferred_miss_fails_before_using_invalid_ids(deferred_miss, case):
+    spec, batch = deferred_miss
+    if case == "request":
+        batch.req_ids = ["other"]
+    elif case == "position":
+        batch.num_computed_tokens_np = [11]
+    elif case == "width":
+        batch.query_start_loc_np = [0, 3]
+    elif case == "worker":
+        spec.process.result.side_effect = RuntimeError("DFlex worker failed")
+    else:
+        spec.process.result.return_value = ([7, 9] if case == "short" else [7, -1, 8], None)
+    with pytest.raises(RuntimeError, match="DFlex"):
+        spec.prepare_tree_verification(batch, None)
+    assert batch.input_ids.tolist() == [5, -1, -1, -1, 88]
+    spec._submit_successors.assert_not_called()
+
+
+def test_discard_drains_pending_miss_once(deferred_miss):
+    spec, _ = deferred_miss
+    spec.discard_request("other")
+    spec.process.result.assert_not_called()
+    spec.discard_request("r")
+    spec.discard_request("r")
+    spec.process.result.assert_called_once_with(7)
+    assert spec._deferred_step is None and not spec.pending
+
+
+def test_staged_miss_at_model_boundary_keeps_short_publication(process_step):
+    spec, batch, features = process_step
+    spec.max_model_len = 13
+    spec.requests["r"] = (13, {9})
+    spec.process.result.return_value = ([7, 9], None)
+    step = spec.submit_step(batch, features, None, features)
+    assert not step.defer
+    assert spec.finish_step(step).tolist() == [[7, 9, 0]]
+    assert spec.scheduled_trees.draft_token_ids == [[7, 9]]
 
 
 def test_publish_reuses_storage_only_after_previous_upload(process_step, monkeypatch):
@@ -216,7 +310,7 @@ def test_chunked_prefill_still_updates_worker_synchronously_without_drafting(pro
     spec.sampled_rows = [[0, 0]]
     batch.prefill_len_np = [24]
     assert spec.propose(batch, None, None, features, None).tolist() == [[0, 0, 0]]
-    assert spec.process.request.call_args.args[1] == ["r", 8, 12, 2, False, None, 64, [9], False]
+    assert spec.process.request.call_args.args[1] == ["r", 8, 12, 2, False, None, 64, [9], False, False]
     spec.process.result.assert_not_called()
 
 
@@ -281,6 +375,7 @@ def test_score_reply_is_decoded_before_matching_and_preserves_offset_odds(proces
     assert op == "score"
     session = object.__new__(DraftSession)
     session.request, session.length, session.stop_at, session.stops = "r", 8, 64, {9}
+    session.fixed_width = False
     session.worker = SimpleNamespace(capacity=3)
     session.graphs = Mock()
     session.graphs.successors.return_value.candidates.return_value = [
@@ -332,9 +427,35 @@ def test_draft_session_rejects_stale_prefix_before_writing_kv():
     session.worker = SimpleNamespace(max_model_len=64)
     session.request, session.length = "current", 8
     with pytest.raises(RuntimeError, match="committed prefix"):
-        session.step(["other", 8, 9, 1, False, 4, 64, [], False], b"xx")
+        session.step(["other", 8, 9, 1, False, 4, 64, [], False, False], b"xx")
     with pytest.raises(ValueError, match="feature matrix size"):
-        session.step(["current", 8, 9, 1, False, 4, 64, [], False], b"x")
+        session.step(["current", 8, 9, 1, False, 4, 64, [], False, False], b"x")
+
+
+@pytest.mark.parametrize("graphs", [False, True])
+@pytest.mark.parametrize("limit, expected", [(64, [7, 9]), (12, [7])])
+def test_only_successor_scoring_trims_a_fixed_width_draft(graphs, limit, expected):
+    session = object.__new__(DraftSession)
+    worker = session.worker = Mock(device="cpu", max_model_len=64, num_speculative_steps=3)
+    session.request, session.length = "r", 8
+    session.layers, session.offsets, session.pages = [], {}, object()
+    session.graphs = Mock() if graphs else None
+    reply = ([7, 9, 0], [1, 2, 3])
+    if graphs:
+        session.graphs.fresh.return_value = reply
+        score = session.graphs.successors
+    else:
+        worker._draft_misses.return_value = [reply]
+        score = worker._draft_successors
+    score.return_value = None
+    payload = ["r", 8, 10, 1, False, 5, limit, [9], True, True]
+    assert session.step(payload, b"abcd") == reply
+    if graphs:
+        session.graphs.fresh.assert_called_once_with(5, 10, 14, set())
+    else:
+        worker._draft_misses.assert_called_once_with([(0, 5, 10, session.pages, 14, set())])
+    session.score(["r", dict(anchor=5, position=10, tokens=reply[0], log_odds=reply[1])], Event())
+    assert score.call_args.args[0 if graphs else 1] == Chain(5, 10, expected, reply[1][: len(expected)])
 
 
 def test_process_graph_modes_require_compatible_capture_and_refill():
@@ -362,6 +483,7 @@ def test_process_graph_modes_require_compatible_capture_and_refill():
 
 def test_short_and_full_chains_replay_and_eager_mode_remains_available():
     session = object.__new__(DraftSession)
+    session.fixed_width = False
     session.worker = Mock(num_speculative_steps=3)
     session.worker._draft_successors.return_value = None
     session.graphs = Mock()

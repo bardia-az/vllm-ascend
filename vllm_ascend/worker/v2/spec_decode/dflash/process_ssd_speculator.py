@@ -21,6 +21,7 @@ class DraftStep(NamedTuple):
     fresh_seq: int | None = None
     anchor: int | None = None
     position: int | None = None
+    defer: bool = False
 
 
 class ProcessCandidates:
@@ -158,6 +159,8 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         self._proposal_buffer = torch.empty_like(self.draft_tokens, device="cpu", pin_memory=True)
         self._proposal_row = self._proposal_buffer.numpy()[0]
         self._proposal_copied = None
+        self._deferred_step: DraftStep | None = None
+        self._draft_placeholders = torch.full_like(self.draft_tokens, -1)
 
     def set_attn(self, *args, **kwargs):
         super().set_attn(*args, **kwargs)
@@ -179,6 +182,14 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
                 self.process.close()
         finally:
             super().shutdown_pipeline()
+
+    def discard_request(self, req_id):
+        step = self._deferred_step
+        if step is not None and step.req == req_id:
+            self._deferred_step = None
+            # Drain even an aborted request, including any worker exception.
+            self.process.result(step.fresh_seq)
+        super().discard_request(req_id)
 
     def _submit_successors(self, batch, index, chain, start, end, deadline):
         seq = self.process.request("score", [batch.req_ids[index], asdict(chain)])
@@ -288,23 +299,58 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             # The pipe consumes these bytes synchronously before the next decode.
             features = staged_features[: end - start]
         raw = memoryview(features.view(torch.uint8).numpy()).cast("B")
-        seq = self.process.request(
-            "step",
-            [req, old, position, features.shape[1], bool(aux_hidden_states), anchor, stop_at, sorted(stops), blind],
-            raw,
+        # Only ordinary split decode supplies staged features. Prefill, hits
+        # and the model context boundary retain exact-width publication.
+        defer = (
+            blind
+            and staged_features is not None
+            and position + 1 + self.num_speculative_steps <= self.max_model_len
         )
-        return DraftStep(req, hit, seq if blind else None, anchor, position)
+        payload = [req, old, position, features.shape[1], bool(aux_hidden_states), anchor, stop_at, sorted(stops)]
+        seq = self.process.request("step", [*payload, blind, defer], raw)
+        return DraftStep(req, hit, seq if blind else None, anchor, position, defer)
 
     def finish_step(self, step: DraftStep) -> torch.Tensor:
-        """Publish the matched or freshly returned chain at the usual proposal point."""
-        req, hit, fresh_seq, anchor, position = step
-        if fresh_seq is not None:
-            tokens, odds = self.process.result(fresh_seq)
+        """Reserve a fixed-width miss or publish a proposal immediately."""
+        if step.defer:
+            if self._deferred_step is not None:
+                raise RuntimeError("Unconsumed DFlex draft reply")
+            self._deferred_step = step
+            self.scheduled_trees = DraftTokenIds([step.req], [[-1] * self.num_speculative_steps])
+            return self._draft_placeholders
+        hit = step.hit
+        if step.fresh_seq is not None:
+            tokens, odds = self.process.result(step.fresh_seq)
             if tokens:
-                hit = Chain(anchor, position, tokens, odds)
+                hit = Chain(step.anchor, step.position, tokens, odds)
         if hit is not None:
-            self.pending[req] = hit
-        return self._publish_paths([req], [hit.tokens if hit else []])
+            self.pending[step.req] = hit
+        return self._publish_paths([step.req], [hit.tokens if hit else []])
+
+    def prepare_tree_verification(self, batch, metadata):
+        step = self._deferred_step
+        if step is not None:
+            self._complete_deferred_step(step, batch)
+        super().prepare_tree_verification(batch, metadata)
+
+    def _complete_deferred_step(self, step: DraftStep, batch):
+        # The single-rank text runner has prepared attention and combined
+        # the anchor with temporary draft slots. Both forward and rejection
+        # sampling read batch.input_ids. Fill those slots on the same stream.
+        if batch.req_ids != [step.req] or int(batch.num_computed_tokens_np[0]) != step.position:
+            raise RuntimeError("Deferred DFlex proposal does not match the scheduled request or position")
+        width = batch.num_draft_tokens
+        start, end = map(int, batch.query_start_loc_np[:2])
+        if not 0 <= width <= self.num_speculative_steps or end - start != width + 1:
+            raise RuntimeError("Invalid deferred DFlex verification width")
+        self._deferred_step = None
+        tokens, odds = self.process.result(step.fresh_seq)
+        if len(tokens) != self.num_speculative_steps or any(t < 0 or t >= self.vocab_size for t in tokens):
+            raise RuntimeError("Invalid fixed-width DFlex draft reply")
+        if width:
+            draft = self._publish_paths([step.req], [tokens])
+            batch.input_ids[start + 1 : end].copy_(draft[0, :width])
+            self.pending[step.req] = Chain(step.anchor, step.position, tokens, odds)
 
     def _publish_paths(self, reqs, paths):
         """Upload one padded row while keeping the scheduler's exact token list."""
