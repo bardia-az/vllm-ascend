@@ -18,6 +18,7 @@
 #
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -166,6 +167,29 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         self.capture_sizes = collect_sorted_captured_token_sizes(self._capture_descs)
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
+
+    def _init_candidates(self) -> None:
+        super()._init_candidates()
+        spec = self.vllm_config.speculative_config
+        tree = getattr(spec, "dflex_tree", None)
+        if (
+            self.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or self.max_num_reqs != 1
+            or self.varlen_decode
+            or tree is None
+            or tree.mode != "ssd"
+            or not tree.draft_process
+        ):
+            return
+        # Each graph has exactly one real request, one anchor and w draft
+        # tokens. Keep the descriptor's uniform length to exclude prefills.
+        full = self._capture_descs.get(CUDAGraphMode.FULL, [])
+        templates = [desc for desc in full if desc.num_reqs == 1 and desc.uniform_token_count == self.decode_query_len]
+        for size in range(self.decode_query_len - 1, 0, -1):
+            for template in templates:
+                desc = replace(template, num_tokens=size, uniform_token_count=size)
+                full.append(desc)
+                self._candidates[size, desc.num_active_loras] = [desc]
 
     def init_breakable_cg_runner(self, model: nn.Module) -> None:
         if self.breakable_cg_runner is None:

@@ -1061,6 +1061,7 @@ def _allocate_kv_cache(
     kv_cache_config: KVCacheConfig,
     shared_layers: dict[str, str],
     device: torch.device,
+    layer_devices: dict[str, torch.device] | None = None,
 ) -> dict[str, torch.Tensor | tuple[torch.Tensor, ...]]:
     """
     Initialize the KV cache buffer with the correct size. The buffer needs to be
@@ -1375,14 +1376,15 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(k_size, alignment, device)
         elif type(example_spec) is FullAttentionSpec and not enable_sfa(vllm_config):
             for layer_name in shared_names:
+                layer_device = (layer_devices or {}).get(layer_name, device)
                 layer_spec = layer_kv_cache_spec[layer_name]
                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
                 if type(layer_spec) is not FullAttentionSpec:
-                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, layer_device)
                     continue
                 if is_c8_mxfp_kv_quant(vllm_config):
                     # One packet-backed allocation holds K, V and both scales.
-                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, layer_device)
                     continue
                 if attn_layers is None:
                     attn_layers = get_layers_from_vllm_config(vllm_config, AttentionLayerBase)
@@ -1396,7 +1398,7 @@ def _allocate_kv_cache(
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
                 ):
-                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
+                    kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, layer_device)
                     continue
                 if layer_spec.page_size_bytes != layer_spec.real_page_size_bytes:
                     raise ValueError(
@@ -1410,8 +1412,8 @@ def _allocate_kv_cache(
                     k_factor, v_factor = calc_split_factor([k_dim, v_dim])
                 k_size = int(layer_size // k_factor)
                 v_size = int(layer_size // v_factor)
-                k_tensor = _allocate_int8_cache_tensor(k_size, alignment, device)
-                v_tensor = _allocate_int8_cache_tensor(v_size, alignment, device)
+                k_tensor = _allocate_int8_cache_tensor(k_size, alignment, layer_device)
+                v_tensor = _allocate_int8_cache_tensor(v_size, alignment, layer_device)
                 kv_cache_raw_tensors[layer_name] = (k_tensor, v_tensor)
         else:
             k_dim, v_dim = _get_attention_kv_cache_dims(example_layer_name, example_spec)
@@ -1443,6 +1445,8 @@ def allocate_kv_cache_main(
     device: torch.device,
     layout: Any,
     kernel_block_sizes: list[int],
+    *,
+    layer_devices: dict[str, torch.device] | None = None,
 ) -> dict[str, Any]:
     """Allocate Ascend KV cache through vLLM main's #51718 entry point.
 
@@ -1459,11 +1463,29 @@ def allocate_kv_cache_main(
         for layer_name, layer in attn_layers.items()
         if (target_layer := getattr(layer, "kv_sharing_target_layer_name", None))
     }
+    if layer_devices:
+        specs = _get_layer_kv_cache_specs(kv_cache_config)
+        if (
+            shared_layers
+            or enable_sfa(vllm_config)
+            or is_c8_mxfp_kv_quant(vllm_config)
+            or KVPPConfig.from_vllm_config(vllm_config).size > 1
+            or any(type(spec) is not FullAttentionSpec for spec in specs.values())
+        ):
+            raise ValueError("Two-card DFlex SSD requires ordinary private full-attention KV pages")
+        draft_device = next(iter(layer_devices.values()))
+        required = kv_cache_config.num_blocks * sum(specs[name].page_size_bytes for name in layer_devices)
+        with torch.npu.device(draft_device):
+            free, _ = torch.npu.mem_get_info(draft_device)
+            reclaimable = torch.npu.memory_reserved(draft_device) - torch.npu.memory_allocated(draft_device)
+        if required > free + reclaimable:
+            raise ValueError("Insufficient draft NPU memory for the scheduled KV pool. Reduce --gpu-memory-utilization.")
 
     raw_tensors = _allocate_kv_cache(
         kv_cache_config,
         shared_layers=shared_layers,
         device=device,
+        layer_devices=layer_devices,
     )
 
     attn_groups: list[AttentionGroup] = []

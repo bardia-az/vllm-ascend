@@ -106,6 +106,7 @@ from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
 from vllm_ascend.worker.utils import disable_compilation
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.attn_utils import (
+    allocate_kv_cache_main,
     build_attn_state,
     skip_ring_state_update,
 )
@@ -121,6 +122,9 @@ from vllm_ascend.worker.v2.pp_transport import (
     use_legacy_spec_pp,
 )
 from vllm_ascend.worker.v2.spec_decode import init_speculator
+from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_speculator import ProcessDFlexSSDSpeculator
+from vllm_ascend.worker.v2.spec_decode.dflash.split_ssd_speculator import SplitDFlexSSDSpeculator
+from vllm_ascend.worker.v2.spec_decode.dflash.ssd_verification import PreparedBatch, SSDVerificationInputs
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
@@ -143,6 +147,7 @@ class NPUModelRunner(GPUModelRunner):
     execute_model_state: ExecuteModelState | None
     kv_connector: KVConnector
     max_num_reqs: int
+    _ssd_inputs: SSDVerificationInputs | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Keep exact host counts until all active consumers are known.
@@ -403,20 +408,64 @@ class NPUModelRunner(GPUModelRunner):
 
     def _init_kv_zero_meta(self) -> None:
         """Use a tuple-aware zeroer for Ascend V1-compatible cache protocols."""
+        split = self.speculator if isinstance(self.speculator, SplitDFlexSSDSpeculator) else None
         self.kv_block_zeroer = AscendV2KVBlockZeroer(
             self.device,
             attn_groups_iter=(g for groups in self.attn_groups for g in groups),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
+            runner_only_attn_layers=split.draft_attn_layer_names if split is not None else None,
             cache_dtype=self.cache_config.cache_dtype,
         )
+        if split is not None:
+            with torch.npu.device(split.device), torch.npu.stream(split.side):
+                split.cache_zeroer = AscendV2KVBlockZeroer(
+                    split.device,
+                    attn_groups_iter=(g for groups in split.attn_groups for g in groups),
+                    kernel_block_sizes=self.kernel_block_sizes,
+                    static_forward_context=self.compilation_config.static_forward_context,
+                    num_blocks=self.kv_cache_config.num_blocks,
+                    cache_dtype=self.cache_config.cache_dtype,
+                )
         if is_c8_mxfp_kv_quant(self.vllm_config):
             # The zeroer skips the static V scales (4th tuple component); the
             # wrapper restores them on pages reassigned from Mamba.
             self.kv_block_zeroer = C8KVBlockZeroer(  # type: ignore[assignment]
                 self.kv_block_zeroer, self._c8_mxfp_v_scale_caches, fill_mxfp_v_scale_cache
             )
+
+    def allocate_kv_cache(self, allocation_context: AbstractContextManager | None) -> dict[str, Any]:
+        split = self.speculator
+        if not isinstance(split, SplitDFlexSSDSpeculator):
+            return super().allocate_kv_cache(allocation_context)
+        from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
+
+        with allocation_context or nullcontext():
+            caches = allocate_kv_cache_main(
+                self.kv_cache_config,
+                self.device,
+                self.cache_config.get_resolved_kv_cache_layout(),
+                self.kernel_block_sizes,
+                layer_devices=dict.fromkeys(split.draft_attn_layer_names, split.device),
+            )
+        for name in split.draft_attn_layer_names:
+            key, value = caches[name]
+            if key.device != split.device or value.device != split.device:
+                raise RuntimeError(
+                    f"DFlex SSD expected KV for {name} on {split.device}, got {key.device} and {value.device}"
+                )
+        bind_kv_cache_to_layers(
+            caches, self.compilation_config.static_forward_context,
+            kv_cache_groups=self.kv_cache_config.kv_cache_groups,
+        )
+        split.side.wait_stream(torch.npu.current_stream(split.device))
+        return caches
+
+    def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        super().update_requests(scheduler_output)
+        if isinstance(self.speculator, SplitDFlexSSDSpeculator):
+            self.speculator.update_draft_pages(scheduler_output)
 
     def initialize_kv_cache(
         self,
@@ -429,6 +478,8 @@ class NPUModelRunner(GPUModelRunner):
         # logical cache configuration. Allocation must honor zero-stride aliases.
         kv_cache_config = deepcopy(kv_cache_config)
         sparse_cfg = self.ascend_config.sparse_kv_offload_config
+        if isinstance(self.speculator, SplitDFlexSSDSpeculator) and sparse_cfg.enabled:
+            raise ValueError("Two-card DFlex SSD requires device-resident KV caches")
         configure_dspark_kv_transfer(
             self.vllm_config, self.speculator, kv_cache_config, is_last_pp_rank=self.is_last_pp_rank
         )
@@ -535,6 +586,31 @@ class NPUModelRunner(GPUModelRunner):
             static_forward_context=self.compilation_config.static_forward_context,
         )
         self.model_state.kvpp_runtime = self.kvpp
+        self._ssd_inputs = None
+        if isinstance(self.speculator, ProcessDFlexSSDSpeculator):
+            spec = self.speculator
+            policy = spec.policy
+            if (
+                spec.draft_graphs
+                and policy.draft_device_index is not None
+                and not self.scheduler_config.async_scheduling
+                and self.adaptive_verification is None
+                and self.pcp_manager is None
+                and self.dcp_size == 1
+                and not sparse_cfg.enabled
+                and self.model_config.rswa_window is None
+                and self.model_state.num_new_sampled_tokens_per_step == 1
+            ):
+                self._ssd_inputs = SSDVerificationInputs(
+                    self.input_buffers,
+                    self.block_tables,
+                    self.num_speculative_steps,
+                    policy.num_rejection_points * policy.num_correction_candidates,
+                    self.max_model_len,
+                    spec.side,
+                    self.attn_groups,
+                )
+            spec.verification_inputs = self._ssd_inputs
         self._skip_spec_cpu_length_sync = self._can_skip_spec_cpu_length_sync()
         logger.info("Speculative CPU length synchronization bypass enabled: %s", self._skip_spec_cpu_length_sync)
 
@@ -555,6 +631,8 @@ class NPUModelRunner(GPUModelRunner):
                 fill_mxfp_v_scale_cache(layer.v_cache_scale, value_scale_cache)
 
     def shutdown(self) -> None:
+        if (shutdown_pipeline := getattr(getattr(self, "speculator", None), "shutdown_pipeline", None)):
+            shutdown_pipeline()
         # Drop C8 packet views before the parent collects tensors and
         # empties the allocator cache.
         entries = getattr(self, "_c8_mxfp_v_scale_caches", None)
@@ -608,6 +686,9 @@ class NPUModelRunner(GPUModelRunner):
         valid_dummy_state_slots: bool = False,
     ):
         self._cpp_execution_time_ms = None
+        if scheduler_output.new_block_ids_to_zero or scheduler_output.kv_cache_block_copies:
+            if (fence := getattr(self.speculator, "fence_cache_access", None)):
+                fence()
         profiling_config = self.ascend_config.scheduler_config.profiling_chunk_config
         execution_start_time = _start_profiling_chunk_timing(
             profiling_config,
@@ -809,6 +890,16 @@ class NPUModelRunner(GPUModelRunner):
         assert num_tokens > 0
 
         req_ids = batch_req_state.req_ids
+
+        if self._ssd_inputs is not None:
+            prepared = self._ssd_inputs.consume(scheduler_output, batch_req_state, batch_desc)
+            if prepared is not None:
+                # The scheduler count agrees with the verified prefix. The
+                # normal D2H snapshot remains available for fallback batches.
+                self.speculator.prepare_staged_verification(prepared)
+                self.eplb.set_batch_phase(False)
+                update_cos_sin(prepared.positions)
+                return prepared
 
         self._update_seq_lens_cpu(scheduler_output, req_ids)
 
@@ -1042,6 +1133,12 @@ class NPUModelRunner(GPUModelRunner):
         update_cos_sin(input_batch.positions)
 
         return input_batch
+
+    def prepare_attn(self, input_batch: AscendInputBatch) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        if isinstance(input_batch, PreparedBatch):
+            tables = self.block_tables.gather_block_tables(input_batch.idx_mapping, num_reqs_padded=1)
+            return tables, self.block_tables.slot_mappings[:, : input_batch.num_tokens]
+        return super().prepare_attn(input_batch)
 
     def prepare_dummy_attn(
         self, input_batch: AscendInputBatch, valid_state_slots: bool = False

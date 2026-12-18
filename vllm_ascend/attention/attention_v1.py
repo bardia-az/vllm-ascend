@@ -230,6 +230,7 @@ class AscendMetadata:
     # for. Only used on the eager path -- graph capture bypasses the cache so
     # the metadata op executes inside the captured region.
     qfa_metadata_cache: dict = field(default_factory=dict)
+    dflex_tree: Any = None
     pcp_local_num_input_tokens: int | None = None
 
 
@@ -1301,6 +1302,11 @@ class AscendAttentionBackendImpl(AttentionImpl):
         num_tokens = query.shape[0]
         if attn_metadata is None:
             return output.fill_(0)
+
+        if getattr(attn_metadata, "dflex_tree", None) is not None:
+            return attn_metadata.dflex_tree.forward(
+                self, layer, query, key, value, kv_cache, attn_metadata, output
+            )
 
         # Initialize key_cache and value_cache from kv_cache if not already set.
         # This is needed for DecodeOnly mode where key/value are None but we still

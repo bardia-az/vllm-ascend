@@ -17,6 +17,8 @@
 
 import math
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 import torch_npu
@@ -62,6 +64,7 @@ _cos: torch.Tensor = None
 _sin: torch.Tensor = None
 _cos_slice: torch.Tensor = None
 _sin_slice: torch.Tensor = None
+_private_slices = ContextVar("dflex_rotary_slices", default=None)
 
 
 def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, device):
@@ -192,7 +195,30 @@ def update_cos_sin(positions):
 
 
 def get_cos_and_sin_slice():
+    private = _private_slices.get()
+    if private is not None:
+        return private
     return _cos_slice, _sin_slice
+
+
+@contextmanager
+def private_cos_sin(positions, cos_sin_cache=None):
+    """Eager side-stream forward. Leave the target's backing buffers untouched."""
+    if cos_sin_cache is None and _cos is not None:
+        cos_sin_cache = _cos_sin_cache
+    if cos_sin_cache is None:
+        yield
+        return
+    pair = cos_sin_cache.index_select(0, positions).view(len(positions), 2, -1)
+    cos, sin = pair.repeat(1, 1, 2).unbind(1)
+    token = _private_slices.set((
+        cos.reshape(1, len(positions), 1, -1).contiguous(),
+        sin.reshape(1, len(positions), 1, -1).contiguous(),
+    ))
+    try:
+        yield
+    finally:
+        _private_slices.reset(token)
 
 
 def rope_forward_oot(
