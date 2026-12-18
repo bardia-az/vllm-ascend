@@ -579,7 +579,8 @@ def test_exact_replay_selects_the_same_width_for_all_stages(width):
             g.successors(Chain(42, 19, [8] * count), Event())
 
 
-def test_graph_init_builds_each_width_with_the_expected_anchor(monkeypatch):
+@pytest.mark.parametrize("mode", ["native", "ar_fusion", "ar_fusion_shared"])
+def test_graph_init_builds_each_width_with_the_expected_anchor(monkeypatch, mode):
     from vllm_ascend.worker.v2.spec_decode.dflash import ssd_graph as module
 
     class Stage:
@@ -594,13 +595,28 @@ def test_graph_init_builds_each_width_with_the_expected_anchor(monkeypatch):
     worker = Mock(num_speculative_steps=15, device="cpu", max_model_len=32768,
                   layer_groups={}, parallel_drafting_token_id=99)
     worker.policy = DFlexTreeConfig(mode="ssd", draft_process=True)
-    worker._draft_forward.side_effect = lambda ids, positions, attention, *a, **kw: torch.ones(len(ids), 32)
+    def forward(ids, positions, attention, *args, **kwargs):
+        states = torch.ones(len(ids), 32)
+        if kwargs.get("fuse_ar"):
+            assert not attention.capture_ar
+            return states, positions.clone()
+        if attention.capture_ar:
+            attention.saved["native"] = positions
+        return states
+
+    worker.model.model.dflex_prefix_mode = mode
+    worker.model.model.project_ar_prefix.side_effect = lambda x, pos: {"fused": x}
+    worker._draft_forward.side_effect = forward
     worker.model.compute_logits.side_effect = lambda hidden: hidden
     worker._refill_tensors.side_effect = lambda pos, plan, meta: (len(plan.ids), len(plan.cuts))
     graphs = SSDDraftGraphs(worker, Mock())
     assert graphs.masked.tolist() == [1] + [99] * 14
     assert set(graphs.by_width) == set(range(1, 16))
+    assert worker.model.model.project_ar_prefix.call_count == (0 if mode == "native" else 15)
     for w, (ar, rank, refill, causal) in graphs.by_width.items():
+        key = "native" if mode == "native" else "fused"
+        assert set(ar.output[1]) == {key}
+        assert ar.output[1][key].tolist() == list(range(1, w + 2))
         assert ar.output[0].shape == (w + 1, 32)
         assert causal.shape == (w + 1, w + 1)
         assert refill.output == (w + 1, min(2, w + 1) * worker.policy.num_correction_candidates)

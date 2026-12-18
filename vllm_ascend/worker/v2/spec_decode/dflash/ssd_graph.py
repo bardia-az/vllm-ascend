@@ -10,7 +10,7 @@ from vllm.v1.spec_decode.dflex_tree import truncate_at_stop
 
 from vllm_ascend.compilation.updatable_graph import ContextSource, UpdatableGraph, get_capture_resource, register_task
 
-from .ssd_speculator import RefillPlan, score_boundaries
+from .ssd_speculator import RefillPlan, score_boundaries, score_chain
 from .tree_attention import TreeAttention, TreeSegment
 
 
@@ -109,11 +109,8 @@ class SSDDraftGraphs:
         causal = torch.ones((width + 1, width + 1), device=worker.device, dtype=torch.bool).tril()
 
         def score():
-            attention = TreeAttention(
-                [TreeSegment(0, 0, width + 1, position, causal)], capture_ar=True, block_tables=tables
-            )
-            hidden = worker._draft_forward(ids, offsets + position, attention, metadata, private_rope=True)
-            return worker.model.compute_logits(hidden), attention.saved
+            segment = TreeSegment(0, 0, width + 1, position, causal)
+            return score_chain(worker, ids, offsets + position, segment, tables, metadata)
 
         def rank():
             return score_boundaries(ar.output[0], ids[1:], worker.policy, None)
