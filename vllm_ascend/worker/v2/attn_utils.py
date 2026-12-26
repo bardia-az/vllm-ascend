@@ -63,7 +63,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
     mxfp_cache_spec,
     mxfp_cache_views_for_spec,
 )
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl, AscendAttentionState
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBuilder
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
@@ -972,6 +972,45 @@ def _uses_single_raw_mla_cache(
     return supports_strided_mla_cache(vllm_config, attn_module, kv_cache_spec)
 
 
+def _can_split_kv_page(spec: KVCacheSpec) -> bool:
+    """Whether a page consists of equal-sized dense key and value data."""
+    return (
+        isinstance(spec, AttentionSpec)
+        and spec.dtype in (torch.float16, torch.bfloat16)
+        and spec.kv_quant_mode == KVQuantMode.NONE
+        and spec.head_size == spec.head_size_v
+        and spec.page_size_bytes == spec.real_page_size_bytes
+        and spec.tokens_per_state == 1
+        and spec.num_head_slots is None
+        and spec.state_content_bytes is None
+    )
+
+
+def _prefer_contiguous_dflash_kv_cache(
+    layer: AttentionLayerBase | None, vllm_config: VllmConfig, spec: FullAttentionSpec
+) -> bool:
+    """Avoid full-cache copies in fused inference attention on CANN 9.1.
+
+    DFlash and DFlex bypass the paged-attention operator. With interleaved
+    pages, FIA can materialize all K and V pages at every verification step.
+    Use the existing split allocation for ordinary target and draft layers.
+    """
+    speculative = getattr(vllm_config, "speculative_config", None)
+    if getattr(speculative, "method", None) not in ("dflash", "dflex"):
+        return False
+    impl = getattr(layer, "impl", None)
+    return (
+        type(impl) is AscendAttentionBackendImpl
+        and impl.sliding_window is None
+        and spec.sliding_window is None
+        and spec.attention_chunk_size is None
+        and vllm_config.model_config.runner_type == "generate"
+        and vllm_config.kv_transfer_config is None
+        and vllm_config.parallel_config.prefill_context_parallel_size == 1
+        and _can_split_kv_page(spec)
+    )
+
+
 def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable[KVCacheSpec]) -> bool:
     """Keep Gemma 4's budget and the V2 runner on the same dense layout.
 
@@ -998,16 +1037,7 @@ def can_share_full_and_sliding_kv_cache(vllm_config: VllmConfig, specs: Iterable
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     if not (layout.is_layer_compact and layout.is_block_compact):
         return False
-    return len({spec.page_size_bytes for spec in specs}) == 1 and all(
-        spec.dtype in (torch.float16, torch.bfloat16)
-        and spec.kv_quant_mode == KVQuantMode.NONE
-        and spec.head_size == spec.head_size_v
-        and spec.page_size_bytes == spec.real_page_size_bytes
-        and spec.tokens_per_state == 1
-        and spec.num_head_slots is None
-        and spec.state_content_bytes is None
-        for spec in specs
-    )
+    return len({spec.page_size_bytes for spec in specs}) == 1 and all(_can_split_kv_page(spec) for spec in specs)
 
 
 def allocate_shared_attention_kv_cache(
@@ -1067,8 +1097,8 @@ def _allocate_kv_cache(
     Initialize the KV cache buffer with the correct size. The buffer needs to be
     reshaped to the desired shape before being used by the models.
 
-    FullAttention caches use a combined allocation for block-strided K/V
-    views. Specialized caches keep their existing allocation layouts.
+    FullAttention defaults to block-strided K/V views. PA and eligible
+    DFlash/DFlex layers use separate contiguous K/V allocations.
     KV transfer aligns each raw allocation to 2 MiB.
 
     Args:
@@ -1397,6 +1427,7 @@ def _allocate_kv_cache(
                     (backend is None or not backend.is_sparse())
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
+                    and not _prefer_contiguous_dflash_kv_cache(layer, vllm_config, layer_spec)
                 ):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, layer_device)
                     continue

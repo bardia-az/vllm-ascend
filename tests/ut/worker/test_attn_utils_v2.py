@@ -15,6 +15,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
     SlidingWindowSpec,
@@ -245,6 +246,127 @@ def test_main_allocator_attention_layout(
     assert torch.count_nonzero(value_cache[3:]) == 0
     assert torch.count_nonzero(second_key) == 0
     assert torch.count_nonzero(second_value) == 0
+
+
+@pytest.mark.parametrize("method", ["dflash", "dflex", "eagle3"])
+@pytest.mark.parametrize("dtype,block_size", [(torch.bfloat16, 128), (torch.float16, 256)])
+@pytest.mark.parametrize("kv_transfer", [False, True])
+def test_dflash_fia_cache_layout(monkeypatch, method, dtype, block_size, kv_transfer):
+    """Exercise the allocator through the views passed to FIA, with PA disabled."""
+    names = ["target.attn", "draft.attn"]
+    spec = FullAttentionSpec(block_size=block_size, num_kv_heads=2, head_size=128, dtype=dtype)
+    num_blocks = 3
+    layer_bytes = num_blocks * spec.page_size_bytes
+    cache = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=len(names) * layer_bytes,
+                layers=names,
+                layer_stride=layer_bytes,
+                block_stride=spec.page_size_bytes,
+                offset=0,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=names, kv_cache_spec=spec)],
+    )
+    config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        kv_transfer_config=object() if kv_transfer else None,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(), runner_type="generate", use_mla=False),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1),
+        quant_config=None,
+    )
+    _configure_pa_allocation_check(monkeypatch, config, pa_enabled=True)
+    config.speculative_config = SimpleNamespace(method=method)
+    assert not attention_utils.using_paged_attention(None, config)
+    impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+    impl.sliding_window = None
+    impl.use_bnsd_kv_cache = False
+    layers = {
+        name: SimpleNamespace(impl=impl, get_attn_backend=lambda: AscendAttentionBackend, num_heads=8)
+        for name in names
+    }
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda *_args: False)
+    kernel_size = 128
+    caches = attn_utils.allocate_kv_cache_main(cache, torch.device("cpu"), None, [kernel_size])
+    split = method in ("dflash", "dflex") and not kv_transfer
+    for name in names:
+        key, value = caches[name]
+        k_view, v_view, size = impl._get_kv_cache_view(key, value)
+        assert size == kernel_size
+        assert k_view.shape == v_view.shape == (num_blocks * block_size // kernel_size, kernel_size, 256)
+        assert k_view.data_ptr() == key.data_ptr() and v_view.data_ptr() == value.data_ptr()
+        assert k_view.is_contiguous() == v_view.is_contiguous() == split
+        assert k_view.stride(0) == v_view.stride(0) == (1 if split else 2) * k_view[0].numel()
+        storage = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in (key, value)}
+        assert len(storage) == (2 if split else 1)
+        assert sum(storage.values()) == layer_bytes + (2 * 1024 * 1024 if kv_transfer else 0)
+
+    key, value = caches[names[0]]
+    key[0].fill_(3)
+    value[-1].fill_(5)
+    assert torch.all(key[0] == 3) and torch.all(value[-1] == 5)
+    assert not torch.count_nonzero(key[1:]) and not torch.count_nonzero(value[:-1])
+    assert all(not torch.count_nonzero(t) for t in caches[names[1]])
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"page_size_padded": 131072},
+        {"head_size_v": 64},
+        {"sliding_window": 128},
+        {"attention_chunk_size": 128},
+        {"kv_quant_mode": KVQuantMode.FP8_PER_TENSOR},
+        {"dtype": torch.int8},
+        {"tokens_per_state": 2},
+        {"num_head_slots": 1},
+        {"state_content_bytes": 1024},
+    ],
+)
+def test_dflash_fia_preserves_special_pages(override):
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dflex"),
+        model_config=SimpleNamespace(runner_type="generate"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        kv_transfer_config=None,
+    )
+    impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+    impl.sliding_window = None
+    layer = SimpleNamespace(impl=impl)
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    assert attn_utils._prefer_contiguous_dflash_kv_cache(layer, config, spec)
+    assert not attn_utils._prefer_contiguous_dflash_kv_cache(layer, config, replace(spec, **override))
+
+
+def test_dflash_fia_preserves_special_layers():
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method="dflash"),
+        model_config=SimpleNamespace(runner_type="generate"),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        kv_transfer_config=None,
+    )
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16)
+    prefer = attn_utils._prefer_contiguous_dflash_kv_cache
+    assert not prefer(None, config, spec)
+    for cls in (AscendC8AttentionBackendImpl, AscendAttentionDCPImpl):
+        impl = cls.__new__(cls)
+        impl.sliding_window = None
+        assert not prefer(SimpleNamespace(impl=impl), config, spec)
+    impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+    layer = SimpleNamespace(impl=impl)
+    impl.sliding_window = 128
+    assert not prefer(layer, config, spec)
+    impl.sliding_window = None
+    config.model_config.runner_type = "pooling"
+    assert not prefer(layer, config, spec)
+    config.model_config.runner_type = "generate"
+    config.parallel_config.prefill_context_parallel_size = 2
+    assert not prefer(layer, config, spec)
 
 
 def test_sparse_offload_allocator_uses_host_main_cache_and_device_resident_buffer(monkeypatch):
@@ -807,6 +929,7 @@ def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
     )
     runner = NPUModelRunner.__new__(NPUModelRunner)
     runner.device = torch.device("cpu")
+    runner.speculator = None
     runner.vllm_config = SimpleNamespace(cache_config=SimpleNamespace(cache_dtype="auto"))
     runner.attn_groups = [[group]]
     runner.kernel_block_sizes = [4]
@@ -824,6 +947,7 @@ def test_v2_model_runner_binds_tuple_aware_zeroer(monkeypatch):
         "kernel_block_sizes": [4],
         "static_forward_context": {},
         "num_blocks": 2,
+        "runner_only_attn_layers": None,
         "cache_dtype": "auto",
     }
 

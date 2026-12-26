@@ -98,6 +98,19 @@ def _check_target_path(model, prompt_ids, reference, draft, prompt_index):
         print(f"DFlex target replay prompt={prompt_index} start={start} tokens={tokens}")
 
 
+def _target_cache_layout(worker):
+    """Inspect the actual V2 bindings used for verification, excluding the draft layers."""
+    runner = worker.model_runner
+    layers = runner.compilation_config.static_forward_context
+    draft_names = runner.speculator.draft_attn_layer_names
+    return {
+        name: tuple(t.is_contiguous() for t in layers[name].kv_cache)
+        for group in runner.kv_cache_config.kv_cache_groups
+        for name in group.layer_names
+        if name not in draft_names
+    }
+
+
 def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch):
     """Gate a joint checkpoint on two visible NPUs, including full-width replay."""
     import json
@@ -147,6 +160,8 @@ def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch):
             }
             print(f"DFlex parity mode={mode} enabled={enabled} graphs={graphs} counters={counters} tokens={tokens}")
             if enabled:
+                (layout,) = model.collective_rpc(_target_cache_layout)
+                assert layout and all(pair == (True, True) for pair in layout.values()), layout
                 assert counters.get("vllm:spec_decode_num_drafts", 0) > 0
                 if graphs:
                     assert eager is not None
