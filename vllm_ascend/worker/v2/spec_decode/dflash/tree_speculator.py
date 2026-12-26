@@ -155,7 +155,7 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
         torch.npu.synchronize()
         logger.info("DFlex stage=%s ms=%.3f", name, (time.perf_counter() - start) * 1000)
 
-    def _draft_forward(self, ids, positions, attention, base_metadata, *, private_rope=False):
+    def _draft_forward(self, ids, positions, attention, base_metadata, *, private_rope=False, fuse_ar=False):
         if len(ids) > self.max_num_tokens:
             raise ValueError(
                 f"Packed DFlex refill needs {len(ids)} query rows, exceeding max_num_batched_tokens="
@@ -182,6 +182,8 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
             update_cos_sin(positions)
             rope = nullcontext()
         with rope, set_forward_context(metadata, self.vllm_config, num_tokens=len(ids), slot_mapping={}):
+            if fuse_ar:
+                return self.model.model.forward_ar(ids, positions)
             return self.model(input_ids=ids, positions=positions, inputs_embeds=None)
 
     def _make_tree(self, req, anchor, position, blind_ids, depth, stops, base_metadata):

@@ -131,6 +131,22 @@ def score_boundaries(logits, tokens, policy, diffusion_odds):
     return cuts.expand_as(corrections).reshape(-1), corrections.reshape(-1)
 
 
+def score_chain(worker, ids, positions, segment, block_tables, metadata):
+    """Score the chain once and return the private memory for every cut."""
+    decoder = getattr(worker.model, "model", None)
+    fuse = getattr(decoder, "dflex_prefix_mode", "native") in ("ar_fusion", "ar_fusion_shared")
+    attention = TreeAttention([segment], capture_ar=not fuse, block_tables=block_tables)
+    if fuse:
+        hidden, features = worker._draft_forward(
+            ids, positions, attention, metadata, private_rope=True, fuse_ar=True
+        )
+        cache = decoder.project_ar_prefix(features, positions)
+    else:
+        hidden = worker._draft_forward(ids, positions, attention, metadata, private_rope=True)
+        cache = attention.saved
+    return worker.model.compute_logits(hidden), cache
+
+
 class DFlexSSDSpeculator(DFlexTreeSpeculator):
     def __init__(self, config, device):
         super().__init__(config, device)
@@ -243,14 +259,12 @@ class DFlexSSDSpeculator(DFlexTreeSpeculator):
         # rows together. Split only when even one branch exceeds the row budget.
         if not diffusion or self.policy.redraft_method == "ar-correction" or len(ids) + self.successor_length > self.max_num_tokens:
             positions = torch.arange(len(ids), device=self.device) + chain.position
-            ar = TreeAttention([TreeSegment(0, 0, len(ids), chain.position)], capture_ar=True, block_tables=block_tables)
+            segment = TreeSegment(0, 0, len(ids), chain.position)
             if trace:
                 trace.mark("ar_start")
-            hidden = self._draft_forward(ids, positions, ar, metadata, private_rope=True)
-            logits = self.model.compute_logits(hidden)
+            logits, ar_cache = score_chain(self, ids, positions, segment, block_tables, metadata)
             if trace:
                 trace.mark("ar_end")
-            ar_cache = ar.saved
         if trace:
             trace.mark("rank_start")
         cuts, first = score_boundaries(logits, ids[1:], self.policy, odds)
