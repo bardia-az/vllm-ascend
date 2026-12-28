@@ -124,7 +124,11 @@ from vllm_ascend.worker.v2.pp_transport import (
 from vllm_ascend.worker.v2.spec_decode import init_speculator
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_speculator import ProcessDFlexSSDSpeculator
 from vllm_ascend.worker.v2.spec_decode.dflash.split_ssd_speculator import SplitDFlexSSDSpeculator
-from vllm_ascend.worker.v2.spec_decode.dflash.ssd_verification import PreparedBatch, SSDVerificationInputs
+from vllm_ascend.worker.v2.spec_decode.dflash.ssd_verification import (
+    PreparedBatch,
+    RepairVerificationInputs,
+    SSDVerificationInputs,
+)
 from vllm_ascend.worker.v2.spec_decode.eagle.speculator import AscendEagleSpeculator
 from vllm_ascend.worker.v2.states import AscendRequestState
 from vllm_ascend.worker.v2.utils import (
@@ -462,6 +466,28 @@ class NPUModelRunner(GPUModelRunner):
         split.side.wait_stream(torch.npu.current_stream(split.device))
         return caches
 
+    def add_requests(self, scheduler_output: SchedulerOutput) -> None:
+        # The base method stages sampler parameters at request admission.
+        # On later steps it republishes the same arrays even with no adds.
+        # Restrict reuse to an already admitted, eligible greedy repair request.
+        inputs = self._ssd_inputs
+        if isinstance(inputs, RepairVerificationInputs) and inputs.spec.policy.repair.reuse_request_state:
+            from vllm.v1.worker.gpu.sample.sampler import Sampler
+
+            cached = scheduler_output.scheduled_cached_reqs
+            if (
+                not scheduler_output.scheduled_new_reqs and not scheduler_output.finished_req_ids
+                and not scheduler_output.preempted_req_ids and not cached.resumed_req_ids
+                and not scheduler_output.has_structured_output_requests
+                and len(cached.req_ids) == 1 and cached.req_ids[0] in inputs.spec.requests
+                and self.req_states.req_id_to_index.get(cached.req_ids[0]) == 0
+                and type(self.sampler) is Sampler and self.sampler.trace_replay_state is None
+                and not self.sampler.thinking_budget_state.enabled
+            ):
+                inputs.spec.repair_stats["reused_request_state"] += 1
+                return
+        super().add_requests(scheduler_output)
+
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         super().update_requests(scheduler_output)
         if isinstance(self.speculator, SplitDFlexSSDSpeculator):
@@ -591,7 +617,8 @@ class NPUModelRunner(GPUModelRunner):
             spec = self.speculator
             policy = spec.policy
             if (
-                spec.draft_graphs
+                policy.mode in ("ssd", "repair")
+                and spec.draft_graphs
                 and policy.draft_device_index is not None
                 and not self.scheduler_config.async_scheduling
                 and self.adaptive_verification is None
@@ -601,16 +628,31 @@ class NPUModelRunner(GPUModelRunner):
                 and self.model_config.rswa_window is None
                 and self.model_state.num_new_sampled_tokens_per_step == 1
             ):
-                self._ssd_inputs = SSDVerificationInputs(
-                    self.input_buffers,
-                    self.block_tables,
-                    self.num_speculative_steps,
-                    policy.num_rejection_points * policy.num_correction_candidates,
-                    self.max_model_len,
-                    spec.side,
-                    self.attn_groups,
-                )
-            spec.verification_inputs = self._ssd_inputs
+                if policy.mode == "repair":
+                    self._ssd_inputs = RepairVerificationInputs(
+                        self.input_buffers, self.block_tables, spec, self.max_model_len, self.attn_groups
+                    )
+                    if policy.repair.graph_sampler:
+                        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+                        from vllm_ascend.worker.v2.spec_decode.dflash.repair_speculator import RepairSamplerGraph
+
+                        sampler = self.rejection_sampler
+                        if isinstance(sampler, RepairSamplerGraph):
+                            sampler = sampler.rejection
+                        if type(sampler) is RejectionSampler:
+                            self.rejection_sampler = RepairSamplerGraph(spec, sampler)
+                else:
+                    self._ssd_inputs = SSDVerificationInputs(
+                        self.input_buffers,
+                        self.block_tables,
+                        self.num_speculative_steps,
+                        policy.num_rejection_points * policy.num_correction_candidates,
+                        self.max_model_len,
+                        spec.side,
+                        self.attn_groups,
+                    )
+            spec.verification_inputs = self._ssd_inputs if policy.mode == "ssd" else None
         self._skip_spec_cpu_length_sync = self._can_skip_spec_cpu_length_sync()
         logger.info("Speculative CPU length synchronization bypass enabled: %s", self._skip_spec_cpu_length_sync)
 
@@ -898,7 +940,8 @@ class NPUModelRunner(GPUModelRunner):
                 # normal D2H snapshot remains available for fallback batches.
                 self.speculator.prepare_staged_verification(prepared)
                 self.eplb.set_batch_phase(False)
-                update_cos_sin(prepared.positions)
+                if prepared.repair_tables is None:
+                    update_cos_sin(prepared.positions)
                 return prepared
 
         self._update_seq_lens_cpu(scheduler_output, req_ids)
@@ -1136,7 +1179,9 @@ class NPUModelRunner(GPUModelRunner):
 
     def prepare_attn(self, input_batch: AscendInputBatch) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         if isinstance(input_batch, PreparedBatch):
-            tables = self.block_tables.gather_block_tables(input_batch.idx_mapping, num_reqs_padded=1)
+            tables = input_batch.repair_tables
+            if tables is None:
+                tables = self.block_tables.gather_block_tables(input_batch.idx_mapping, num_reqs_padded=1)
             return tables, self.block_tables.slot_mappings[:, : input_batch.num_tokens]
         return super().prepare_attn(input_batch)
 

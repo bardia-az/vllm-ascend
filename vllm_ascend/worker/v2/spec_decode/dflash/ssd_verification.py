@@ -10,7 +10,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm.v1.worker.utils import AttentionGroup
 
-from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder, AscendMetadata
+from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder, AscendAttentionState, AscendMetadata
 from vllm_ascend.ops.triton.v2.spec_decode.activate_ssd import activate_ssd
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
@@ -31,6 +31,7 @@ class PreparedBatch(AscendInputBatch):
     ssd_attention = None
     ssd_score: PreparedScore | None = None
     successors_submitted = False
+    repair_tables = None
 
     def stage_attention(self, groups):
         # Only the base FIA builder has this exact one-row decode layout.
@@ -310,4 +311,107 @@ class SSDVerificationInputs:
         batch.positions.copy_(self.positions[position:end])
         batch.input_ids.copy_(self.ids[plan.row, :q])
         self.tables.slot_mappings[:, :q].copy_(self.slots[:, plan.offset : plan.offset + q])
+        return batch
+
+
+class RepairVerificationInputs(SSDVerificationInputs):
+    """Prepare a single scheduled tree from host state and exact-width templates."""
+
+    def __init__(self, buffers, tables, spec, max_model_len, attn_groups):
+        super().__init__(buffers, tables, spec.capacity, 1, max_model_len, spec.side, attn_groups)
+        self.spec = spec
+        self.activate = (
+            self.fused and spec.policy.repair.fused_inputs
+            and tables.num_kv_cache_groups == tables.cp_size == tables.max_num_reqs == 1
+            and tables._slot_mapping_enabled == [True]
+            and tables.kernel_block_sizes == tables.block_sizes
+            and tables.block_tables[0].gpu.shape == tables.input_block_tables[0].shape
+            and tables.block_tables[0].gpu.shape[1] <= 1024
+            and tables.block_tables[0].gpu.is_contiguous()
+            and tables.input_block_tables[0].is_contiguous()
+            and spec.capacity < 128
+        )
+
+    def consume(self, output, state, desc):
+        q = state.num_tokens
+        if (
+            q not in self.templates
+            or state.has_prefill
+            or len(state.req_ids) != 1
+            or state.idx_mapping_np[0] != 0
+            or desc.cg_mode != CUDAGraphMode.FULL
+            or desc.num_reqs != 1
+            or desc.num_tokens != q
+            or desc.uniform_token_count != q
+            or output.has_structured_output_requests
+            or output.block_table_updates
+            or output.new_block_ids_to_zero
+            or output.kv_cache_block_copies
+        ):
+            return None
+        req = state.req_ids[0]
+        cached = output.scheduled_cached_reqs
+        if cached.req_ids != [req] or cached.resumed_req_ids:
+            return None
+        position = cached.num_computed_tokens[0]
+        end = position + q
+        tokens = output.scheduled_spec_decode_tokens.get(req)
+        if (
+            not tokens
+            or len(tokens) != q - 1
+            or position <= 0
+            or position < state.prefill_len_np[0]
+            or end > len(self.positions)
+            or q > self.buffers.input_ids.numel()
+            or q > self.tables.slot_mappings.shape[1]
+        ):
+            return None
+        spec = self.spec
+        step = spec._deferred_step
+        if step is not None:
+            if step.req != req or step.position != position or tokens != [-1] * (q - 1):
+                return None
+            # Only this anchor is consumed before the deferred reply fills
+            # the remaining positions in prepare_tree_verification().
+            ids = [step.anchor]
+        else:
+            proposal = spec.pending.get(req)
+            if proposal is None or proposal.position != position or proposal.tree.tokens[1:] != tokens:
+                return None
+            ids = proposal.tree.tokens
+        batch = PreparedBatch(
+            **self.templates[q],
+            req_ids=state.req_ids,
+            idx_mapping_np=state.idx_mapping_np,
+            num_computed_tokens_np=np.array([position], dtype=np.int32),
+            seq_lens_cpu_upper_bound=torch.tensor([end], dtype=torch.int32, device="cpu"),
+            prefill_len_np=state.prefill_len_np,
+            num_computed_prefill_tokens_np=state.num_computed_prefill_tokens_np,
+            is_prefilling_np=state.is_prefilling_np,
+            attn_state=AscendAttentionState.ChunkedPrefill,
+        )
+        batch.stage_attention(self.attn_groups)
+        batch.seq_lens_np[0] = end
+        if self.activate:
+            from vllm_ascend.ops.triton.v2.spec_decode.activate_ssd import activate_repair
+
+            pages = int(self.tables.num_blocks.np[0, 0])
+            if (end - 1) // self.tables.kernel_block_sizes[0] < pages <= self.tables.input_block_tables[0].shape[1]:
+                staged = spec.published_ids(proposal) if step is None else None
+                if staged is None:
+                    staged = spec._upload(ids, batch.input_ids.dtype)
+                else:
+                    spec.repair_stats["reused_proposals"] += 1
+                activate_repair(staged, self.buffers, self.tables, position, q, pages)
+                batch.repair_tables = tuple(self.tables.input_block_tables)
+                spec.repair_stats["fused_inputs"] += 1
+                return batch
+        self.buffers.query_start_loc.copy_(self.locations[q])
+        batch.seq_lens.copy_(self.lengths[end : end + 1])
+        batch.positions.copy_(self.positions[position:end])
+        batch.input_ids[:len(ids)].copy_(spec._upload(ids, batch.input_ids.dtype))
+        # Physical slots always follow packed storage order. Logical RoPE
+        # depths are applied later, after computing slots from the live table.
+        self.tables.compute_slot_mappings(batch.idx_mapping, batch.query_start_loc, batch.positions, q)
+        spec.repair_stats["prepared"] += 1
         return batch
