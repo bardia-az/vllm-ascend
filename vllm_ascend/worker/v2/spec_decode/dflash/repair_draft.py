@@ -107,10 +107,11 @@ class RepairDraft:
             min(policy.spine_topk, worker.vocab_size) ** i for i in range(1, width + 1)
         )
         self.fresh_width = self.capacity if policy.fresh_topk > 1 else width
+        self.int8_head = None
         self.short_head = None
         self.vocab = self.inverse = None
         limit = policy.draft_vocab_limit
-        if limit is not None and limit < worker.vocab_size:
+        if policy.int8_draft_head or (limit is not None and limit < worker.vocab_size):
             model = worker.model
             processor = model.logits_processor
             weight = model.lm_head.weight
@@ -122,8 +123,17 @@ class RepairDraft:
                 or processor.soft_cap is not None
                 or processor.head_dtype not in (None, torch.bfloat16)
             ):
-                raise ValueError("draft_vocab_limit needs an unscaled full BF16 draft head with identity token IDs")
-            if policy.draft_vocab_path is None:
+                raise ValueError("DFlex head overrides need an unscaled full BF16 draft head with identity token IDs")
+            if policy.int8_draft_head:
+                import torch_npu
+
+                # One scale per vocabulary row. Keep the transposed view:
+                # materializing a transposed copy changes the matmul layout.
+                quantized, scales = torch_npu.npu_dynamic_quant(
+                    weight[: worker.vocab_size].contiguous(), dst_type=torch.int8
+                )
+                self.int8_head = quantized.t(), scales
+            elif policy.draft_vocab_path is None:
                 self.short_head = weight[:limit].contiguous()
             else:
                 self.vocab, self.inverse = draft_vocabulary(
@@ -242,6 +252,14 @@ class RepairDraft:
         return True
 
     def _logits(self, hidden):
+        if self.int8_head is not None:
+            import torch_npu
+
+            weight, scales = self.int8_head
+            x, per_token = torch_npu.npu_dynamic_quant(hidden, dst_type=torch.int8)
+            return torch_npu.npu_quant_matmul(
+                x, weight, scales, pertoken_scale=per_token, output_dtype=torch.bfloat16
+            )
         if self.short_head is not None:
             return torch.nn.functional.linear(hidden, self.short_head)
         return self.worker.model.compute_logits(hidden)

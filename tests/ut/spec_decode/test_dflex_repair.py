@@ -516,6 +516,25 @@ def test_displaced_path_reorders_sampler_rows_and_rejects_sibling(worker, bonus)
     spec.target_attention.commit.assert_called_once()
 
 
+def test_int8_draft_head_scales_each_hidden_row(monkeypatch):
+    import torch_npu
+
+    engine = object.__new__(RepairDraft)
+    x = torch.randn(2, 6, dtype=torch.bfloat16)
+    scales = torch.ones(13)
+    engine.int8_head = torch.ones(13, 6, dtype=torch.int8).t(), scales
+    activation, per_token = torch.ones_like(x, dtype=torch.int8), torch.ones(2)
+    quant = Mock(return_value=(activation, per_token))
+    matmul = Mock(return_value=torch.zeros(2, 13, dtype=x.dtype))
+    monkeypatch.setattr(torch_npu, "npu_dynamic_quant", quant)
+    monkeypatch.setattr(torch_npu, "npu_quant_matmul", matmul)
+    assert engine._logits(x) is matmul.return_value
+    quant.assert_called_once_with(x, dst_type=torch.int8)
+    matmul.assert_called_once_with(
+        activation, engine.int8_head[0], scales, pertoken_scale=per_token, output_dtype=torch.bfloat16
+    )
+
+
 def test_limited_draft_never_crosses_logit_rows_for_external_anchors():
     table = score_table(
         torch.tensor([[0.0, 3.0], [2.0, 0.0]]),
