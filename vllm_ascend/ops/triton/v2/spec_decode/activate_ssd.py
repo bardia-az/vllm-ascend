@@ -57,10 +57,10 @@ def activate_ssd(ids, slots, buffers, slot_mappings, row, offset, position, q):
     )
 
 
-@triton.jit(do_not_specialize=["position", "q", "num_ids", "num_blocks"])
+@triton.jit(do_not_specialize=["position", "q", "num_ids", "num_blocks", "anchor"])
 def _activate_repair_kernel(
     ids, input_ids, positions, query_start_loc, seq_lens, slot_mappings, table, gathered,
-    position, q, num_ids, num_blocks,
+    position, q, num_ids, num_blocks, anchor,
     PAGE: tl.constexpr, TABLE_SIZE: tl.constexpr, BLOCK: tl.constexpr,
 ):
     # Physical rows follow the packed order. The verifier replaces the
@@ -68,6 +68,7 @@ def _activate_repair_kernel(
     i = tl.arange(0, BLOCK)
     pos = position + i
     token = tl.load(ids + i, i < num_ids, other=0)
+    token = tl.where((i == 0) & (num_ids == 0), anchor, token)
     page = tl.load(table + pos // PAGE, i < q, other=0)
     tl.store(input_ids + i, token, i < q)
     tl.store(positions + i, pos, i < q)
@@ -78,12 +79,20 @@ def _activate_repair_kernel(
     tl.store(gathered + i, blocks, i < TABLE_SIZE)
 
 
-def activate_repair(ids, buffers, tables, position, q, num_blocks):
+def activate_repair(ids, buffers, tables, position, q, num_blocks, *, anchor=None):
+    if anchor is not None:
+        # Deferred trees need just a scalar. The remaining lanes are
+        # overwritten before verification, after the ordered worker reply.
+        num_ids = 0
+        ids = buffers.input_ids
+    else:
+        anchor = 0
+        num_ids = ids.numel()
     table = tables.block_tables[0].gpu
     gathered = tables.input_block_tables[0]
     _activate_repair_kernel[(1,)](
         ids, buffers.input_ids, buffers.positions, buffers.query_start_loc, buffers.seq_lens,
-        tables.slot_mappings, table, gathered, position, q, ids.numel(), num_blocks,
+        tables.slot_mappings, table, gathered, position, q, num_ids, num_blocks, anchor,
         PAGE=tables.kernel_block_sizes[0], TABLE_SIZE=table.shape[1],
         BLOCK=triton.next_power_of_2(max(table.shape[1], 128)),
     )

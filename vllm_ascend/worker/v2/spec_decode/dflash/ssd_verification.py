@@ -33,8 +33,8 @@ class PreparedBatch(AscendInputBatch):
     successors_submitted = False
     repair_tables = None
 
-    def stage_attention(self, groups):
-        # Only the base FIA builder has this exact one-row decode layout.
+    def stage_attention(self, groups, *, repair=False):
+        # Only the base FIA builder has this exact single-request layout.
         # Specialized backends, mixed groups and padding keep their builders.
         if not groups or len(groups) != 1 or len(groups[0]) != 1:
             return
@@ -46,7 +46,7 @@ class PreparedBatch(AscendInputBatch):
             or type(builder.kv_cache_spec) is not FullAttentionSpec
             or builder.metadata_cls is not AscendMetadata
             or builder.pcp_enabled
-            or q > builder.decode_threshold
+            or (not repair and q > builder.decode_threshold)
             or builder.speculative_config is None
             or not builder.speculative_config.parallel_drafting
         ):
@@ -54,10 +54,14 @@ class PreparedBatch(AscendInputBatch):
         # As in AscendAttentionMetadataBuilder.build, parallel drafting uses
         # the device length tensor. The exact host lengths are already known.
         # These views are not read or written until the schedule is validated.
+        # The ordinary builder classifies the one long query as one
+        # prefill. Preserve its counters without copying seq_lens to CPU.
+        wide = q > builder.decode_threshold
         metadata = AscendMetadata(
             num_actual_tokens=q,
-            num_decode_tokens=q,
-            num_decodes=1,
+            num_decode_tokens=0 if wide else q,
+            num_decodes=int(not wide),
+            num_prefills=int(wide),
             max_query_len=q,
             actual_seq_lengths_q=[q],
             seq_lens_list=self.seq_lens_cpu_upper_bound.tolist(),
@@ -367,6 +371,7 @@ class RepairVerificationInputs(SSDVerificationInputs):
         ):
             return None
         spec = self.spec
+        overlap = spec.policy.repair.overlap_lookup
         step = spec._deferred_step
         if step is not None:
             if step.req != req or step.position != position or tokens != [-1] * (q - 1):
@@ -390,7 +395,9 @@ class RepairVerificationInputs(SSDVerificationInputs):
             is_prefilling_np=state.is_prefilling_np,
             attn_state=AscendAttentionState.ChunkedPrefill,
         )
-        batch.stage_attention(self.attn_groups)
+        batch.stage_attention(self.attn_groups, repair=overlap)
+        if batch.ssd_attention is not None and batch.ssd_attention.metadata.num_prefills:
+            spec.repair_stats["wide_meta"] += 1
         batch.seq_lens_np[0] = end
         if self.activate:
             from vllm_ascend.ops.triton.v2.spec_decode.activate_ssd import activate_repair
@@ -398,11 +405,14 @@ class RepairVerificationInputs(SSDVerificationInputs):
             pages = int(self.tables.num_blocks.np[0, 0])
             if (end - 1) // self.tables.kernel_block_sizes[0] < pages <= self.tables.input_block_tables[0].shape[1]:
                 staged = spec.published_ids(proposal) if step is None else None
-                if staged is None:
+                anchor = step.anchor if step is not None and overlap else None
+                if anchor is not None:
+                    spec.repair_stats["scalar_anchor"] += 1
+                elif staged is None:
                     staged = spec._upload(ids, batch.input_ids.dtype)
                 else:
                     spec.repair_stats["reused_proposals"] += 1
-                activate_repair(staged, self.buffers, self.tables, position, q, pages)
+                activate_repair(staged, self.buffers, self.tables, position, q, pages, anchor=anchor)
                 batch.repair_tables = tuple(self.tables.input_block_tables)
                 spec.repair_stats["fused_inputs"] += 1
                 return batch

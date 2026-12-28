@@ -251,9 +251,14 @@ def test_activate_repair_matches_physical_slots():
                     assert buffers.positions[:width].tolist() == physical
                     assert buffers.query_start_loc.tolist() == [0, width, width]
                     assert buffers.seq_lens.tolist() == [position + width]
+                for anchor in (0, 17, 151935):
+                    activate_repair(None, buffers, tables, position, width, len(blocks), anchor=anchor)
+                    assert buffers.input_ids[:width].tolist() == [anchor] + [0] * (width - 1)
+                    assert tables.slot_mappings[0, :width].tolist() == expected
+                    assert buffers.positions[:width].tolist() == physical
 
 
-@pytest.mark.parametrize("serving_mode", ["ssd", "repair", "repair_replay"])
+@pytest.mark.parametrize("serving_mode", ["ssd", "repair", "repair_replay", "adaptive"])
 def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch, serving_mode):
     """Gate a joint checkpoint on two visible NPUs, including full-width replay."""
     import json
@@ -266,6 +271,9 @@ def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch, serving_mo
     mode = json.loads((Path(draft) / "config.json").read_text()).get("dflex_prefix_mode")
     if mode not in ("ar_fusion", "ar_fusion_shared"):
         pytest.skip("Requires a joint AR fusion checkpoint")
+    adaptive = serving_mode == "adaptive"
+    if adaptive:
+        serving_mode = "repair"
     replay = serving_mode == "repair_replay"
     if replay:
         vocab = os.environ.get("DFLEX_TEST_DRAFT_VOCAB")
@@ -285,6 +293,13 @@ def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch, serving_mo
         )
         if serving_mode == "repair":
             policy.update(repair=dict(early_score=True), max_verify_nodes=31)
+            if adaptive:
+                policy["repair"].update(
+                    futures=2, branches=3, repairs=4, tail=8, tail_topk=4, fresh_topk=4, tips=2,
+                    spine_topk=4, rescore_nodes=15, allocation="joint", device_frontier=True,
+                    overlap_features=True, overlap_commit=True, graph_context=True, overlap_lookup=True,
+                    fused_inputs=True, reuse_request_state=True, page_replay=True, graph_sampler=True,
+                )
             if replay:
                 policy["repair"].update(
                     futures=3, branches=3, repairs=6, tail=10, tail_topk=3, fresh_topk=4, tips=2,
@@ -331,19 +346,25 @@ def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch, serving_mo
                     if graphs:
                         assert replays.get(32, 0) > 0
                         assert sum(replays.values()) == activity["verifications"]
-                        if replay:
-                            # Logprob requests take the standard sampler. Only
-                            # graph-specific counters may differ from eager.
+                        if replay or adaptive:
+                            # Logprob requests take the standard sampler.
                             assert activity.get("sample_replay", 0) == 0
                             assert activity.get("fused_inputs", 0) > 0
-                            assert activity.get("reused_proposals", 0) > 0
+                            assert activity.get("reused_proposals", 0) + activity.get("queued_lookups", 0) > 0
                             assert activity.get("overlapped_commits", 0) > 0
                             graph_only = {
                                 "prepared", "page_replays", "fused_inputs", "reused_request_state",
                                 "reused_proposals", "device_paths", "sample_replay",
                             }
-                            for key in (activity.keys() | eager_activity.keys()) - graph_only:
-                                assert activity.get(key, 0) == eager_activity.get(key, 0), key
+                            # Adaptive graph rows are in expansion order.
+                            # The eager implementation packs its greedy path
+                            # first, so only the verified outputs must agree.
+                            if adaptive:
+                                assert activity.get("wide_meta", 0) > 0
+                                assert activity.get("scalar_anchor", 0) > 0
+                            if replay:
+                                for key in (activity.keys() | eager_activity.keys()) - graph_only:
+                                    assert activity.get(key, 0) == eager_activity.get(key, 0), key
                             greedy = SamplingParams(temperature=0, max_tokens=64, ignore_eos=True)
                             plain = model.generate(prompts, greedy, use_tqdm=False)
                             assert [list(out.outputs[0].token_ids) for out in plain] == tokens

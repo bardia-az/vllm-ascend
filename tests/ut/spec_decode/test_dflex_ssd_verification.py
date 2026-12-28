@@ -414,3 +414,40 @@ def test_stage_before_output_wait_and_only_publish_the_verified_hit(setup_inputs
     assert spec.scheduled_trees.draft_token_ids == [[2, 3]]
     assert spec.pending["r"] is hit
     assert inputs.consume(*schedule(hit)).input_ids.tolist() == [9, 2, 3]
+
+
+@pytest.mark.parametrize("q", [15, 16, 17, 24, 32])
+def test_repair_staging_preserves_attention_query_classification(q):
+    from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+    from vllm_ascend.attention.attention_v1 import AscendAttentionMetadataBuilder
+    from vllm_ascend.worker.v2.spec_decode.dflash.ssd_verification import PreparedBatch
+
+    builder = object.__new__(AscendAttentionMetadataBuilder)
+    builder.kv_cache_spec = object.__new__(FullAttentionSpec)
+    builder.pcp_enabled = False
+    builder.decode_threshold = 16
+    builder.speculative_config = SimpleNamespace(parallel_drafting=True)
+    builder.attn_mask_builder = Mock()
+    builder.model_config = SimpleNamespace(runner_type="generate")
+    group = SimpleNamespace(get_metadata_builder=lambda i: builder, layer_names=["a", "b"])
+    batch = SimpleNamespace(
+        num_tokens=q, seq_lens_cpu_upper_bound=torch.tensor([128 + q]), seq_lens=torch.tensor([128 + q]),
+        cu_num_logits=torch.tensor([0, q]), query_start_loc=torch.tensor([0, q]), attn_state=None,
+        ssd_attention=None,
+    )
+    PreparedBatch.stage_attention(batch, [[group]])
+    if q > 16:
+        assert batch.ssd_attention is None
+    PreparedBatch.stage_attention(batch, [[group]], repair=True)
+    md = batch.ssd_attention.metadata
+    assert md.num_prefills == int(q > 16)
+    assert md.num_decodes == int(q <= 16)
+    assert md.num_decode_tokens == (q if q <= 16 else 0)
+    assert md.num_actual_tokens == md.max_query_len == q
+    assert md.actual_seq_lengths_q == [q]
+    assert md.seq_lens_list == [128 + q]
+    batch.ssd_attention = None
+    builder.pcp_enabled = True
+    PreparedBatch.stage_attention(batch, [[group]], repair=True)
+    assert batch.ssd_attention is None
