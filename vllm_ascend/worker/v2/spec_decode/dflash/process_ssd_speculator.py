@@ -9,6 +9,7 @@ import torch
 from vllm.config import CompilationMode, CUDAGraphMode
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.spec_decode.dflex_ssd import CacheMatch
+from vllm.v1.spec_decode.dflex_tree import TokenTree
 
 from .process_ssd_ipc import DraftProcess
 from .split_ssd_speculator import SplitDFlexSSDSpeculator
@@ -16,13 +17,23 @@ from .ssd_speculator import Chain, DFlexSSDSpeculator
 from .ssd_verification import PreparedBatch
 
 
+class TreeProposal(NamedTuple):
+    position: int
+    tree: TokenTree
+
+    @property
+    def anchor(self):
+        return self.tree.tokens[0]
+
+
 class DraftStep(NamedTuple):
     req: str
-    hit: Chain | None = None
+    hit: Chain | TreeProposal | None = None
     fresh_seq: int | None = None
     anchor: int | None = None
     position: int | None = None
     defer: bool = False
+    reserved: int = 0
 
 
 class ProcessCandidates:
@@ -60,6 +71,10 @@ def child_engine_args(config):
     policy = asdict(spec.dflex_tree)
     # The child sees just one NPU and owns its own private page table.
     policy.update(draft_process=False, draft_cpu_cores=None, draft_device_index=None)
+    if policy["mode"] == "repair":
+        # The child initializes a standard local SSD model and page table.
+        # The private repair passes receive the parent policy separately.
+        policy.update(mode="ssd", repair=None, max_verify_nodes=None, log_rounds=False)
     draft = dict(
         method="dflex",
         model=spec.model,
@@ -108,6 +123,15 @@ def use_draft_graphs(config):
         return False
     spec = config.speculative_config
     compilation = config.compilation_config
+    tree = spec.dflex_tree
+    if tree.mode == "repair":
+        size = tree.node_capacity(spec.num_speculative_tokens) + 1
+        if (
+            compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or size not in (compilation.cudagraph_capture_sizes or ())
+        ):
+            raise ValueError("DFlex repairs require FULL_DECODE_ONLY with the packed target width")
+        return not spec.enforce_eager
     if (
         compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
         or spec.num_speculative_tokens + 1 not in (compilation.cudagraph_capture_sizes or ())
@@ -115,7 +139,6 @@ def use_draft_graphs(config):
         raise ValueError("DFlex process SSD requires FULL_DECODE_ONLY with a full-width target capture")
     if spec.enforce_eager:
         return False
-    tree = spec.dflex_tree
     if (
         tree.scoring_method != "ar-prefix"
         or tree.redraft_method != "ar-correction"
@@ -176,7 +199,9 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
                 if index >= torch.npu.device_count():
                     raise ValueError(f"DFlex SSD draft_device_index={index} is outside the visible NPU list")
             self.process = DraftProcess(
-                child_engine_args(self.vllm_config), index, self.policy.draft_cpu_cores, draft_graphs=self.draft_graphs
+                child_engine_args(self.vllm_config), index, self.policy.draft_cpu_cores,
+                draft_graphs=self.draft_graphs,
+                repair=asdict(self.policy) if self.policy.mode == "repair" else None,
             )
 
     def shutdown_pipeline(self):
@@ -222,7 +247,7 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
         if req not in self.requests or req in self.terminal:
             return None
         start, end = map(int, batch.query_start_loc_np[:2])
-        capacity = self.num_speculative_steps + 1
+        capacity = getattr(self, "feature_capacity", self.num_speculative_steps) + 1
         if not 0 < end - start <= capacity:
             return None
 
@@ -315,13 +340,8 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             # The output event has made this pinned prefix visible to the host.
             features = staged_features[: end - start]
         raw = memoryview(features.view(torch.uint8).numpy()).cast("B")
-        # Only ordinary split decode supplies staged features. Prefill, hits
-        # and the model context boundary retain exact-width publication.
-        defer = (
-            blind
-            and staged_features is not None
-            and position + 1 + self.num_speculative_steps <= self.max_model_len
-        )
+        width = self._deferred_width(position, stop_at, stops, staged_features) if blind else 0
+        defer = width > 0
         payload = [req, old, position, features.shape[1], bool(aux_hidden_states), anchor, stop_at, sorted(stops)]
         if hit is not None and staged_features is not None and self.verification_inputs is not None:
             # Keep the sender's pinned storage out of the next D2H copy. The
@@ -330,7 +350,12 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             self._feature_buffer, self._spare_features = self._spare_features, self._feature_buffer
             return DraftStep(req, hit)
         seq = self.process.request("step", [*payload, blind, defer], raw)
-        return DraftStep(req, hit, seq if blind else None, anchor, position, defer)
+        return DraftStep(req, hit, seq if blind else None, anchor, position, defer, width)
+
+    def _deferred_width(self, position, stop_at, stops, staged_features):
+        if staged_features is None or position + 1 + self.num_speculative_steps > self.max_model_len:
+            return 0
+        return self.num_speculative_steps
 
     def finish_step(self, step: DraftStep) -> torch.Tensor:
         """Reserve a fixed-width miss or publish a proposal immediately."""
@@ -344,7 +369,8 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             if self._deferred_step is not None:
                 raise RuntimeError("Unconsumed DFlex draft reply")
             self._deferred_step = step
-            self.scheduled_trees = DraftTokenIds([step.req], [[-1] * self.num_speculative_steps])
+            width = step.reserved or self.num_speculative_steps
+            self.scheduled_trees = DraftTokenIds([step.req], [[-1] * width])
             return self._draft_placeholders
         hit = step.hit
         if step.fresh_seq is not None:

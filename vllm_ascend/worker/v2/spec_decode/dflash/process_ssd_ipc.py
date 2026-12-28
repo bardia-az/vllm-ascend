@@ -33,7 +33,7 @@ class PreparedScore:
 
 
 class DraftProcess:
-    def __init__(self, engine_args, device_index, cpu_cores, *, draft_graphs=False):
+    def __init__(self, engine_args, device_index, cpu_cores, *, draft_graphs=False, repair=None):
         self.connection, peer = Pipe()
         self.sequence = 0
         self._prefetched = None
@@ -59,7 +59,7 @@ class DraftProcess:
         finally:
             peer.close()
         try:
-            send(self.connection, [engine_args, draft_graphs])
+            send(self.connection, [engine_args, draft_graphs, repair])
             ready = self.result(0, timeout=envs.VLLM_ENGINE_READY_TIMEOUT_S)
             if ready["pid"] != self.process.pid or ready["device"] != 0 or set(ready["cpus"]) != expected_cpus:
                 raise RuntimeError(f"Unexpected SSD drafter placement: {ready}")

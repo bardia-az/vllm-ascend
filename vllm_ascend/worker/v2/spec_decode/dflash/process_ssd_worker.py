@@ -42,7 +42,9 @@ def prepare_matches(proposal, branches, capacity, remaining, stops):
 
 
 class DraftSession:
-    def __init__(self, worker, *, draft_graphs=False):
+    repair_width: int | None = None
+
+    def __init__(self, worker, *, draft_graphs=False, repair=None):
         self.worker = worker
         self.graphs = None
         self.fixed_width = False
@@ -63,7 +65,16 @@ class DraftSession:
                 self.pages.device[gid] = torch.arange(1, blocks + 1, device=worker.device, dtype=torch.int32)[None, :]
                 self.offsets[gid] = worker.block_tables.kernel_block_sizes[gid]
         worker.side.wait_stream(torch.npu.current_stream(worker.device))
-        if draft_graphs:
+        if repair is not None:
+            from vllm.config.speculative import DFlexTreeConfig
+
+            from .repair_draft import RepairDraft
+
+            with torch.inference_mode(), torch.npu.device(worker.device), torch.npu.stream(worker.side):
+                with isolated_forward_context(), use_workspace_lane(1):
+                    self.graphs = RepairDraft(worker, self.pages, DFlexTreeConfig(**repair), draft_graphs)
+                    self.repair_width = self.graphs.fresh_width
+        elif draft_graphs:
             from .ssd_graph import SSDDraftGraphs
 
             with torch.inference_mode(), torch.npu.device(worker.device), torch.npu.stream(worker.side):
@@ -79,19 +90,23 @@ class DraftSession:
         if len(raw) != (end - old) * cols * 2:
             raise ValueError("Invalid BF16 SSD feature matrix size")
         w = self.worker
-        features = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(end - old, cols).to(w.device)
-        pos = torch.arange(old, end, dtype=torch.long, device=w.device)
-        slots = {gid: (pos + offset).int() for gid, offset in self.offsets.items()}
-        layer_slots = [slots[w.layer_groups[name]] for name in self.layers]
-        hidden = w.model.combine_hidden_states(features) if combine else features
-        w.model.precompute_and_store_context_kv(hidden, pos, layer_slots)
+        if not (self.repair_width and combine and self.graphs.update_context(old, end, cols, raw)):
+            features = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(end - old, cols).to(w.device)
+            pos = torch.arange(old, end, dtype=torch.long, device=w.device)
+            slots = {gid: (pos + offset).int() for gid, offset in self.offsets.items()}
+            layer_slots = [slots[w.layer_groups[name]] for name in self.layers]
+            hidden = w.model.combine_hidden_states(features) if combine else features
+            w.model.precompute_and_store_context_kv(hidden, pos, layer_slots)
         self.length = end
         self.stop_at, self.stops = stop_at, set(stops)
         self.fixed_width = fixed_width
         if blind:
             # A predicted stop is tentative. Return the entire block for the
             # target to verify, retaining the actual limits for SSD scoring.
-            draft_end = end + 1 + w.num_speculative_steps if fixed_width else stop_at
+            width = self.repair_width or w.num_speculative_steps
+            draft_end = end + 1 + width if fixed_width else stop_at
+            if self.repair_width:
+                draft_end = min(draft_end, stop_at, w.max_model_len)
             draft_stops = set() if fixed_width else self.stops
             if self.graphs is not None:
                 return self.graphs.fresh(anchor, end, draft_end, draft_stops)
@@ -100,6 +115,11 @@ class DraftSession:
         return None
 
     def score(self, payload, deadline):
+        if len(payload) == 4:
+            req, position, tokens, parents = payload
+            if req != self.request or position != self.length:
+                raise RuntimeError("DFlex tree scoring received stale draft context")
+            return self.graphs.prepare(position, tokens, parents, self.stops, deadline)
         req, values = payload
         chain = Chain(**values)
         if req != self.request or chain.position != self.length:
@@ -124,9 +144,9 @@ class DraftSession:
         )
 
 
-def serve(wrapper, connection, draft_graphs):
+def serve(wrapper, connection, draft_graphs, repair=None):
     worker = wrapper.model_runner.speculator
-    session = DraftSession(worker, draft_graphs=draft_graphs)
+    session = DraftSession(worker, draft_graphs=draft_graphs, repair=repair)
     send(
         connection,
         [0, "ok", dict(pid=os.getpid(), device=torch.npu.current_device(), cpus=sorted(os.sched_getaffinity(0)))],
@@ -177,13 +197,13 @@ def main():
     from vllm import LLM
 
     with Connection(int(sys.argv[1])) as connection:
-        args, draft_graphs = receive(connection)
+        args, draft_graphs, repair = receive(connection)
         try:
             engine = LLM(**args)
             try:
                 # UniProcExecutor calls serve in this process with its initialized worker.
                 with torch.inference_mode():
-                    (seq,) = engine.collective_rpc(serve, args=(connection, draft_graphs))
+                    (seq,) = engine.collective_rpc(serve, args=(connection, draft_graphs, repair))
             finally:
                 engine.llm_engine.engine_core.shutdown()
                 del engine
