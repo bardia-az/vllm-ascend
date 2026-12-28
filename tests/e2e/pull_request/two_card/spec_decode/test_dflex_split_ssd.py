@@ -111,7 +111,109 @@ def _target_cache_layout(worker):
     }
 
 
-def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch):
+def _repair_activity(worker):
+    spec = worker.model_runner.speculator
+    return dict(spec.repair_stats), {n: g.replays for n, g in spec.repair_graphs.items()}
+
+
+def test_repair_device_path_matches_tree_walk():
+    """All path lengths, including sibling skips and coincidental bonus matches."""
+    import random
+
+    import torch
+    from vllm.v1.spec_decode.dflex_tree import TokenTree
+
+    from vllm_ascend.ops.triton.dflex_tree_commit import select_path
+
+    rng = random.Random(42)
+    device = torch.device("npu:0")
+    for rows in (16, 24, 32, 48, 64):
+        for chain in (False, True):
+            tree = TokenTree(0)
+            for i in range(1, rows):
+                tree.append(i - 1 if chain else rng.randrange(i), i)
+            visible = torch.zeros((rows, rows), dtype=torch.bool)
+            for i in range(rows):
+                visible[i, tree.path(i)] = True
+            mask = visible.to(device)
+            ids = torch.tensor(tree.tokens, device=device, dtype=torch.int32)
+            positions = torch.tensor(tree.depths, device=device) + 125
+            parents = torch.tensor([0, *tree.parents[1:]], device=device)
+            for end in range(rows):
+                winners = [rng.randrange(rows + 3) for _ in range(rows)]
+                path = tree.path(end)
+                for child in path[1:]:
+                    winners[tree.parents[child]] = tree.tokens[child]
+                count = len(path)
+                winners[end] = count if count not in tree.children[end] else rows + 1
+                assert tree.accept(winners, rows) == path
+                src, picked, pos = select_path(torch.tensor(winners, device=device), parents, mask, ids, positions, 128)
+                assert src.tolist() == path + list(range(count, rows))
+                assert picked[:count].tolist() == path
+                assert pos[:count].tolist() == list(range(125, 125 + count))
+                if count < rows:
+                    assert picked[count].item() != winners[end]
+
+
+def test_sliding_repair_mask_matches_full_rebuild():
+    import torch
+
+    from vllm_ascend.worker.v2.spec_decode.dflash.tree_attention import PagedTreeMask
+
+    for rows, history in ((2, 0), (31, 0), (32, 0), (45, 32), (48, 32), (60, 80)):
+        mask = PagedTreeMask(rows, 32768, "npu", history, page_replay=True, fused=True)
+        mask.page_size = 128
+        for ctx in (1, 2, 103, 127, 128, 130, 251, 1690, 1650, 1989, 64, 14, 32768 - mask.columns):
+            visible = torch.rand(rows, mask.columns) > 0.5
+            step = visible.to("npu")
+            mask.stage(ctx, step)
+            reference = torch.zeros(mask.mask.shape, dtype=torch.bool)
+            reference[0, 0, :, ctx : ctx + mask.columns] = ~visible
+            reference[0, 0, :, ctx + mask.columns : mask.graph_context(ctx) + mask.columns] = True
+            assert torch.equal(mask.mask.cpu(), reference), (rows, history, ctx)
+
+
+def test_activate_repair_matches_physical_slots():
+    """Use a nonmonotonic page table and exercise both full and deferred input."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_ascend.ops.triton.v2.spec_decode.activate_ssd import activate_repair
+
+    device = torch.device("npu:0")
+    for page, size in ((128, 256), (64, 9)):
+        blocks = [23, 17, 35, 6, 21, 10, 8, 39]
+        table = torch.full((1, size), -7, dtype=torch.int32, device=device)
+        table[0, :len(blocks)] = torch.tensor(blocks, device=device)
+        tables = SimpleNamespace(
+            kernel_block_sizes=[page], block_tables=[SimpleNamespace(gpu=table)],
+            input_block_tables=[torch.full_like(table, -3)],
+            slot_mappings=torch.full((1, 256), -1, dtype=torch.int32, device=device),
+        )
+        buffers = SimpleNamespace(
+            input_ids=torch.zeros(256, device=device, dtype=torch.int32),
+            positions=torch.zeros(256, device=device, dtype=torch.int64),
+            query_start_loc=torch.empty(3, device=device, dtype=torch.int32),
+            seq_lens=torch.empty(1, device=device, dtype=torch.int32),
+        )
+        for width in (2, 7, 16, 31, 32, 48, 64, 128):
+            for position in (page - 1, page, 2 * page + 1):
+                for n, dtype in ((1, torch.int32), (width, torch.int32), (width, torch.int64)):
+                    ids = torch.arange(101, 101 + n, device=device, dtype=dtype)
+                    activate_repair(ids, buffers, tables, position, width, len(blocks))
+                    physical = list(range(position, position + width))
+                    expected = [page * blocks[i // page] + i % page for i in physical]
+                    assert tables.slot_mappings[0, :width].tolist() == expected
+                    assert tables.input_block_tables[0][0].tolist() == blocks + [0] * (size - len(blocks))
+                    assert buffers.input_ids[:width].tolist() == ids.tolist() + [0] * (width - n)
+                    assert buffers.positions[:width].tolist() == physical
+                    assert buffers.query_start_loc.tolist() == [0, width, width]
+                    assert buffers.seq_lens.tolist() == [position + width]
+
+
+@pytest.mark.parametrize("serving_mode", ["ssd", "repair", "repair_replay"])
+def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch, serving_mode):
     """Gate a joint checkpoint on two visible NPUs, including full-width replay."""
     import json
     from pathlib import Path
@@ -123,6 +225,12 @@ def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch):
     mode = json.loads((Path(draft) / "config.json").read_text()).get("dflex_prefix_mode")
     if mode not in ("ar_fusion", "ar_fusion_shared"):
         pytest.skip("Requires a joint AR fusion checkpoint")
+    replay = serving_mode == "repair_replay"
+    if replay:
+        vocab = os.environ.get("DFLEX_TEST_DRAFT_VOCAB")
+        if not vocab:
+            pytest.skip("Set DFLEX_TEST_DRAFT_VOCAB to the frequency-ordered draft token IDs")
+        serving_mode = "repair"
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     prompts = ["The first fifty prime numbers are", "List the positive integers from 1 to 100."]
@@ -130,10 +238,19 @@ def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch):
     eager = None
     for enabled, graphs in ((True, False), (True, True), (False, False)):
         policy = dict(
-            mode="ssd", draft_process=True, draft_device_index=1,
+            mode=serving_mode, draft_process=True, draft_device_index=1,
             num_rejection_points=2, num_correction_candidates=3,
             rank_full_block=True, skip_original_correction=False, log_rounds=True,
         )
+        if serving_mode == "repair":
+            policy.update(repair=dict(early_score=True), max_verify_nodes=31)
+            if replay:
+                policy["repair"].update(
+                    futures=3, branches=3, repairs=6, tail=10, tail_topk=3, fresh_topk=4, tips=2,
+                    draft_vocab_path=vocab, draft_vocab_limit=49152, overlap_features=True,
+                    overlap_commit=True, graph_context=True, fused_inputs=True, reuse_request_state=True,
+                    page_replay=True, graph_sampler=True,
+                )
         spec = dict(
             method="dflex", model=draft, num_speculative_tokens=15,
             enforce_eager=not graphs, dflex_tree=policy,
@@ -144,7 +261,9 @@ def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch):
             max_num_batched_tokens=512, max_num_seqs=1, kv_cache_memory_bytes=2 * 1024**3,
             gpu_memory_utilization=0.55,
             enable_prefix_caching=False, disable_log_stats=False, generation_config="vllm",
-            compilation_config=dict(cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[16])
+            compilation_config=dict(
+                cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[32 if serving_mode == "repair" else 16]
+            )
             if graphs else {},
             additional_config={"enable_cpu_binding": False},
             speculative_config=spec if enabled else None,
@@ -163,6 +282,38 @@ def test_ar_fusion_process_graphs_match_eager_and_target(monkeypatch):
                 (layout,) = model.collective_rpc(_target_cache_layout)
                 assert layout and all(pair == (True, True) for pair in layout.values()), layout
                 assert counters.get("vllm:spec_decode_num_drafts", 0) > 0
+                if serving_mode == "repair":
+                    ((activity, replays),) = model.collective_rpc(_repair_activity)
+                    print(f"DFlex repair activity={activity} replays={replays}")
+                    assert activity.get("hits", 0) > 0
+                    assert activity.get("branching_trees", 0) > 0
+                    if graphs:
+                        assert replays.get(32, 0) > 0
+                        assert sum(replays.values()) == activity["verifications"]
+                        if replay:
+                            # Logprob requests take the standard sampler. Only
+                            # graph-specific counters may differ from eager.
+                            assert activity.get("sample_replay", 0) == 0
+                            assert activity.get("fused_inputs", 0) > 0
+                            assert activity.get("reused_proposals", 0) > 0
+                            assert activity.get("overlapped_commits", 0) > 0
+                            graph_only = {
+                                "prepared", "page_replays", "fused_inputs", "reused_request_state",
+                                "reused_proposals", "device_paths", "sample_replay",
+                            }
+                            for key in (activity.keys() | eager_activity.keys()) - graph_only:
+                                assert activity.get(key, 0) == eager_activity.get(key, 0), key
+                            greedy = SamplingParams(temperature=0, max_tokens=64, ignore_eos=True)
+                            plain = model.generate(prompts, greedy, use_tqdm=False)
+                            assert [list(out.outputs[0].token_ids) for out in plain] == tokens
+                            ((after, _),) = model.collective_rpc(_repair_activity)
+                            assert after.get("sample_replay", 0) > 0
+                            print(f"DFlex sampler replays={after['sample_replay']}")
+                        else:
+                            assert replays.get(16, 0) > 0
+                            assert activity == eager_activity
+                    else:
+                        eager_activity = activity
                 if graphs:
                     assert eager is not None
                     assert tokens == [row[0] for row in eager]
