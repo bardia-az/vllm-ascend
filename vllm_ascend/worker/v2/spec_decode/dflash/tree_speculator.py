@@ -73,14 +73,14 @@ class TreeVerificationProfile:
 
 
 class DFlexTreeSpeculator(AscendDFlashSpeculator):
+    paged_verification = False
+
     def __init__(self, config, device):
         super().__init__(config, device)
         self.policy = self.speculative_config.dflex_tree
         self.capacity = self.policy.node_capacity(self.num_speculative_steps)
-        # SSD verifies an ordinary linear chain. Only the dedicated process
-        # backend can keep tree construction outside the target's graph.
-        linear_target = self.policy.mode == "ssd" and self.policy.draft_process
-        if not config.model_config.enforce_eager and not linear_target:
+        process_target = self.policy.mode in ("ssd", "repair") and self.policy.draft_process
+        if not config.model_config.enforce_eager and not process_target:
             raise ValueError("DFlex trees require eager execution unless using SSD with draft_process")
         if self.requires_non_causal:
             raise ValueError("DFlex trees require a causal revealed-prefix checkpoint")
@@ -164,8 +164,8 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
         device = self.device
         positions = torch.as_tensor(positions, device=device, dtype=torch.long)
         ids = torch.as_tensor(ids, device=device, dtype=torch.int32)
-        # No draft query writes to persistent pages. The scratch K/V stays with
-        # this forward, separate from the committed context precomputed by DFlash.
+        # The private repair worker may reuse uncommitted slots as scratch.
+        # No draft query may modify the prefix precomputed by DFlash.
         metadata = None
         if base_metadata is not None:
             metadata = {}
@@ -342,6 +342,7 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
         if not batch.num_draft_tokens:
             return
         segments = []
+        changed_positions = False
         for i, req in enumerate(batch.req_ids):
             start, end = map(int, batch.query_start_loc_np[i : i + 2])
             context = int(batch.num_computed_tokens_np[i])
@@ -352,12 +353,25 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                 if end - start != n + 1 or n >= len(tree.tokens):
                     raise RuntimeError("scheduled DFlex tree and worker layout disagree")
                 rows = range(n + 1)
-                seg.visible = ancestor_mask(tree, rows, rows, self.device)
-                batch.positions[start:end] = batch.positions.new_tensor(tree.depths[: n + 1]) + context
+                if self.paged_verification:
+                    # A single repair request owns the whole decode batch.
+                    # Its chain positions and RoPE buffers are already correct.
+                    seg.visible, positions = self.verification_layout(tree, context, batch.positions.dtype)
+                    if positions is not None:
+                        batch.positions[start:end].copy_(positions)
+                        changed_positions = True
+                else:
+                    seg.visible = ancestor_mask(tree, rows, rows, self.device)
+                    batch.positions[start:end] = batch.positions.new_tensor(tree.depths[: n + 1]) + context
+                    changed_positions = True
                 self.active.append((i, start, n + 1, tree))
             segments.append(seg)
-        update_cos_sin(batch.positions)
+        # Only the prepared FULL graph path can postpone RoPE until replay.
+        if changed_positions and getattr(batch, "repair_tables", None) is None:
+            update_cos_sin(batch.positions)
         self.target_attention = TreeAttention(segments, write_target=True)
+        if self.paged_verification:
+            self.target_attention.block_tables = {name: meta.block_tables for name, meta in metadata.items()}
         if self.active and self.policy.profile_tree_rounds:
             self.tree_profile = TreeVerificationProfile()
         for meta in metadata.values():
@@ -378,11 +392,13 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
         if profile:
             profile.mark("predictions_to_host", device=False)
         dest, source = [], []
+        queued_commit = False
         for idx, start, count, tree in self.active:
             offset = int(batch.cu_num_logits_np[idx])
             prediction = winners[offset : offset + count]
             path = tree.accept(prediction, count)
-            if self.policy.log_rounds:
+            original_gain = None
+            if self.policy.log_rounds and not self.paged_verification:
                 repairs = self.repair_coverage.pop(batch.req_ids[idx])
                 original_gain = len(path) - 1 - repairs.matching_depth(tree.tokens[j] for j in path[1:])
             end, stops = self.requests[batch.req_ids[idx]]
@@ -398,13 +414,24 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
             first = next((i for i, node in enumerate(path) if node != i), length)
             if first < length:
                 moved = path[first:]
+                if self.paged_verification:
+                    self.committed_path = path
                 src = [start + j for j in moved]
                 dest.extend(range(start + first, start + length))
                 source.extend(src)
             if profile:
                 profile.mark("cpu_path_and_indices", device=False)
             if first < length:
-                logits[offset + first : offset + length] = logits[[offset + j for j in moved]]
+                logit_rows = [offset + j for j in moved]
+                if self.paged_verification and start == offset:
+                    # Reuse the same device indices for the logits, inputs,
+                    # positions, KV and hidden states of this one request.
+                    self.gather = self._upload([dest, source], torch.long).unbind()
+                    src = logit_rows = self.gather[1]
+                    if getattr(self, "_stage_commit", False):
+                        self._enqueue_commit()
+                        queued_commit = True
+                logits[offset + first : offset + length] = logits[logit_rows]
                 if profile:
                     profile.mark("logits_reorder")
                 batch.input_ids[start + first : start + length] = batch.input_ids[src]
@@ -413,7 +440,7 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                 batch.positions[start + first : start + length] = batch.positions[src]
                 if profile:
                     profile.mark("positions_reorder")
-            if length < count:
+            if length < count and (not self.paged_verification or tree.tokens[length] == prediction[path[-1]]):
                 # The next slot represents a missing child. Force a mismatch
                 # with this parent's actual argmax, even when a sibling has it.
                 batch.input_ids[start + length] = (prediction[path[-1]] + 1) % logits.shape[-1]
@@ -426,7 +453,7 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
             if self.policy.log_rounds:
                 logger.info(
                     "DFlex request=%s scheduled_nodes=%d accepted=%d committed=%d target_rows=%d "
-                    "original_gain=%d moved_rows=%d",
+                    "original_gain=%s moved_rows=%d",
                     batch.req_ids[idx],
                     count - 1,
                     length - 1,
@@ -437,8 +464,9 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                 )
             if profile:
                 profile.mark("round_bookkeeping", device=False)
-        if source:
-            self.gather = (torch.tensor(dest, device=self.device), torch.tensor(source, device=self.device))
+        if source and not queued_commit:
+            if self.gather is None:
+                self.gather = (torch.tensor(dest, device=self.device), torch.tensor(source, device=self.device))
             if profile:
                 profile.mark("move_indices_to_device")
             self.target_attention.commit(*self.gather)

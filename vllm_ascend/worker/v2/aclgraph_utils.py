@@ -177,7 +177,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
             or self.max_num_reqs != 1
             or self.varlen_decode
             or tree is None
-            or tree.mode != "ssd"
+            or tree.mode not in ("ssd", "repair")
             or not tree.draft_process
         ):
             return
@@ -185,7 +185,10 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         # tokens. Keep the descriptor's uniform length to exclude prefills.
         full = self._capture_descs.get(CUDAGraphMode.FULL, [])
         templates = [desc for desc in full if desc.num_reqs == 1 and desc.uniform_token_count == self.decode_query_len]
-        for size in range(self.decode_query_len - 1, 0, -1):
+        # Repair trees shrink near the request limit. Capture every possible
+        # nonempty proposal, leaving anchor-only steps on ordinary attention.
+        minimum = 2 if tree.mode == "repair" else 1
+        for size in range(self.decode_query_len - 1, minimum - 1, -1):
             for template in templates:
                 desc = replace(template, num_tokens=size, uniform_token_count=size)
                 full.append(desc)
@@ -271,7 +274,18 @@ class ModelAclGraphManager(ModelCudaGraphManager):
     def _updatable_graph_replay(self, desc, attn_metadata):
         graph = self.graphs[desc]
         assert isinstance(graph, UpdatableGraph)
-        resolved_tasks = graph.resolve_tasks(ContextSource(attn_metadata))
+        repair_graphs = getattr(self.model_runner.speculator, "repair_graphs", None)
+        context = attn_metadata
+        if repair_graphs is not None:
+            plan = repair_graphs[desc.num_tokens]
+            context = plan.stage(attn_metadata)
+            if plan.mask.can_reuse(graph, context):
+                self.update_stream.wait_stream(torch.npu.current_stream())
+                ret = super().run_fullgraph(desc)
+                plan.mask.release_tasks(graph, self.update_stream)
+                self.model_runner.speculator.repair_stats["page_replays"] += 1
+                return ret
+        resolved_tasks = graph.resolve_tasks(ContextSource(context))
         self.update_stream.wait_stream(torch.npu.current_stream())
         ret = super().run_fullgraph(desc)
         graph.update(self.update_stream, resolved_tasks)
@@ -296,6 +310,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         """Capture CUDA graphs for model forward pass."""
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
+        model.capture_repair_attention = getattr(self.model_runner.speculator, "capture_repair_attention", None)
         pcp_manager = getattr(self.model_runner, "pcp_manager", None)
         if pcp_manager is not None:
             cudagraph_utils.prepare_inputs_to_capture = partial(
@@ -335,6 +350,7 @@ class ModelWithContext(nn.Module):
         self.is_draft_model = is_draft_model
         self.is_draft_model_prefill = is_draft_model_prefill
         self.device_metadata = device_metadata
+        self.capture_repair_attention = None
 
     def forward(self, *args, **kwargs):
         forward_context = get_forward_context()
@@ -352,6 +368,12 @@ class ModelWithContext(nn.Module):
         try:
             if self.device_metadata is not None:
                 self.device_metadata.begin_forward()
+            if self.capture_repair_attention is not None:
+                from vllm_ascend.ops.rotary_embedding import update_cos_sin
+
+                self.capture_repair_attention(forward_context.attn_metadata, len(kwargs["positions"]))
+                # Read the live tree depths from the graph's positions buffer.
+                update_cos_sin(kwargs["positions"])
             return self.original_model(*args, **kwargs)
         finally:
             # Warmup and actual capture receive separate prepare_attn calls.
