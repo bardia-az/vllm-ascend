@@ -103,6 +103,9 @@ class RepairDraft:
         self.policy = policy = config.repair
         self.width = width = worker.num_speculative_steps
         self.capacity = config.node_capacity(width)
+        self.tree_handoff = self._supports_frontier(policy) and policy.rescore_nodes <= sum(
+            min(policy.spine_topk, worker.vocab_size) ** i for i in range(1, width + 1)
+        )
         self.fresh_width = self.capacity if policy.fresh_topk > 1 else width
         self.short_head = None
         self.vocab = self.inverse = None
@@ -200,6 +203,14 @@ class RepairDraft:
                 if stage in ("primary", "secondary"):
                     self.banks[stage] = graph.output[1:]
         self.captured_banks = self.banks.copy()
+
+    @staticmethod
+    def _supports_frontier(policy):
+        if not policy.device_frontier:
+            return False
+        from vllm.triton_utils import HAS_TRITON
+
+        return HAS_TRITON
 
     def _write_context(self):
         start = self.context_data[:8].view(torch.int64)
@@ -299,8 +310,10 @@ class RepairDraft:
         k = min(logits.shape[-1], count + self.stop_slots)
         table = score_table(
             logits, ids, parents, k, limited=self.short_head is not None, vocab=self.vocab, inverse=self.inverse,
-            include_ids=stage == "secondary" and context is None and not policy.rescore_nodes,
+            include_ids=stage == "secondary" and context is None and (not policy.rescore_nodes or self.tree_handoff),
         )
+        if stage == "secondary" and context is None and self.tree_handoff:
+            table = torch.cat((table, parents[:, None].float()), dim=1)
         return table, attention.saved, projected
 
     def _use_graph(self):
@@ -354,7 +367,8 @@ class RepairDraft:
         return self._scores(table, layout, count, [len(t.tokens) for t in trees]), layout
 
     def _scores(self, table, layout, count, lengths, predictions=None):
-        k = (table.shape[1] - 1) // 2
+        tree_rows = bool(layout.previous and getattr(self, "tree_handoff", False) and self._use_graph())
+        k = (table.shape[1] - 1 - 2 * tree_rows) // 2
         if k < min(count, self.worker.vocab_size):
             raise RuntimeError("DFlex shortlist is smaller than the requested exit budget")
         # This single readback is the boundary between AR and CPU ranking.
@@ -362,7 +376,19 @@ class RepairDraft:
         scores = []
         for length, start in zip(lengths, layout.starts, strict=True):
             top, edge = [], []
-            if predictions is not None:
+            if predictions is not None and tree_rows:
+                rows = values[start : start + length]
+                tree = unpack_tree(
+                    [int(row[-2]) for row in rows],
+                    [-1] + [int(row[-1]) - start for row in rows[1:]],
+                    length - 1, self.worker.vocab_size,
+                )
+                predictions.append(tree)
+                # Pass four gathers from the original graph rows. Replace
+                # only the placeholder ancestry, including the prior bank.
+                for i, parent in enumerate(tree.parents[1:], 1):
+                    layout.visible[start + i] = [*layout.visible[start + parent], layout.previous + start + i]
+            elif predictions is not None:
                 # Skip each future's anchor and all padding rows.
                 predictions.append([int(row[-1]) for row in values[start + 1 : start + length]])
             for row in values[start : start + length]:
@@ -371,31 +397,44 @@ class RepairDraft:
             scores.append(Scores(top, edge))
         return scores
 
-    def refill_and_score(self, bank, prefixes, tokens):
+    def refill_and_score(self, bank, prefixes, tokens, stops=()):
         """Queue both middle passes before reading the scores or draft IDs."""
         if not self._use_graph():
             return None
         width = self.width
+        if stops:
+            # Reserve a full tree only if every marginal has enough legal
+            # choices, even when all stop tokens occur in its top-k.
+            k = min(self.policy.spine_topk, self.worker.vocab_size) - len(stops)
+            if not self.tree_handoff or k < 2 or self.policy.rescore_nodes > sum(k**i for i in range(1, width + 1)):
+                return None
         previous = len(bank.tokens)
-        masks = [self.worker.parallel_drafting_token_id] * width
-        drafts = [chain(token, masks[:-1], ()) for token in tokens]
-        spines = pack(drafts, self.sizes["spines"], previous, prefixes)
-        queries = [chain(token, masks, ()) for token in tokens]
-        secondary = pack(queries, self.sizes["secondary"], previous, prefixes)
-        # Stage both layouts before submitting work. The copies below use
-        # the same stream as both graphs. Unused future slots stay masked.
+        mask = self.worker.parallel_drafting_token_id
+        spines = pack_chains(tokens, prefixes, width, self.sizes["spines"], previous, mask)
         first = self._stage("spines", spines)
-        second = self._stage("secondary", secondary)
-        count = len(tokens)
-        ids = self.buffers["secondary"][:8 * (1 + count * (width + 1))].view(torch.long)[1:]
         self._replay("spines", first)
-        predictions = first.output.view(-1, width)[:count]
-        ids.view(count, width + 1)[:, 1:].copy_(predictions)
+        # Build the next layout while the parallel graph executes. All
+        # writes to the secondary buffers share its ordered device stream.
+        nodes = self.policy.rescore_nodes or width
+        secondary = pack_chains(tokens, prefixes, nodes + 1, self.sizes["secondary"], previous, mask)
+        second = self._stage("secondary", secondary, defer_mask=self.tree_handoff)
+        count = len(tokens)
+        if self.tree_handoff:
+            from vllm_ascend.ops.triton.dflex_frontier import build_frontier
+
+            build_frontier(
+                first.output, self.buffers["secondary"], count, previous, nodes, self.policy.protect, width, stops
+            )
+            self._stage_mask("secondary")
+        else:
+            ids = self.buffers["secondary"][:8 * (1 + count * (width + 1))].view(torch.long)[1:]
+            predictions = first.output.view(-1, width)[:count]
+            ids.view(count, width + 1)[:, 1:].copy_(predictions)
         self._replay("secondary", second)
         table, native, projected = second.output
         self.banks["secondary"] = native, projected
         drafts = []
-        scores = self._scores(table, secondary, self.policy.branches + self.policy.tips, [width + 1] * count, drafts)
+        scores = self._scores(table, secondary, self.policy.branches + self.policy.tips, [nodes + 1] * count, drafts)
         return drafts, scores, secondary
 
     def refill(self, bank, prefixes, tokens, width):

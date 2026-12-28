@@ -156,6 +156,23 @@ def test_repair_graph_uses_verification_width():
     assert not use_draft_graphs(config)
 
 
+def test_linked_branch_scores_restore_local_parent_rows_and_cross_bank_ancestry():
+    draft = object.__new__(RepairDraft)
+    draft.worker = SimpleNamespace(vocab_size=64)
+    draft.tree_handoff = True
+    draft._use_graph = lambda: True
+    layout = pack_chains([1, 2], [[0, 3], [0, 5, 7]], 4, 8, 9, 0)
+    # edge mass, two probabilities, two token IDs, chosen ID, global parent
+    rows = [[1, .75, .25, 31, 32, i + 4, p] for i, p in enumerate([0, 0, 0, 2, 4, 4, 4, 5])]
+    trees = []
+    first, second = draft._scores(torch.tensor(rows), layout, 2, [4, 4], trees)
+    assert first.top[0] == second.top[0] == [(31, .75), (32, .25)]
+    assert trees[0].parents == [-1, 0, 0, 2]
+    assert trees[1].parents == [-1, 0, 0, 1]
+    assert layout.visible[3] == [0, 3, 9, 11, 12]
+    assert layout.visible[7] == [0, 5, 7, 13, 14, 16]
+
+
 def test_linked_scores_return_full_ids_without_anchors_or_padding():
     draft = object.__new__(RepairDraft)
     draft.worker = SimpleNamespace(vocab_size=16)

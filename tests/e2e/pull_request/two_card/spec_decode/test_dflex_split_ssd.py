@@ -116,6 +116,47 @@ def _repair_activity(worker):
     return dict(spec.repair_stats), {n: g.replays for n, g in spec.repair_graphs.items()}
 
 
+@pytest.mark.parametrize("nodes,k,stops", [(11, 3, ()), (15, 4, ()), (19, 3, ()), (15, 4, (2, 3))])
+def test_repair_device_frontier(nodes, k, stops):
+    """Check each prefix and its physical attention mask, including a padded future."""
+    import torch
+    from vllm.v1.spec_decode.dflex_repair import pack, parallel_tree, unpack_tree
+
+    from vllm_ascend.ops.triton.dflex_frontier import build_frontier
+    from vllm_ascend.worker.v2.spec_decode.dflash.repair_draft import pack_chains, pack_inputs
+
+    width, history = 15, 32
+    rows = 2 * (nodes + 1)
+    rng = torch.Generator(device="cpu").manual_seed(149)
+    for count in (1, 2):
+        anchors, prefixes = [71, 86][:count], [[0, 4, 7], [0, 6]][:count]
+        layout = pack_chains(anchors, prefixes, nodes + 1, rows, history, 98)
+        data = pack_inputs(layout, 53).to("npu:0")
+        probs = torch.rand(2 * width, k, generator=rng).softmax(-1).sort(descending=True).values
+        ids = torch.arange(2 * width * k).view(-1, k) + 100
+        if stops:
+            ids[::2, :2] = torch.tensor(stops)
+            ids[1::2, 1:3] = torch.tensor(stops)
+        candidates = torch.cat((probs, ids.float()), dim=1)
+        build_frontier(candidates.to(data.device), data, count, history, nodes, 0, width, stops)
+        meta = data.cpu()[8 : 8 * (1 + 3 * rows)].view(torch.long).view(3, rows)
+        trees = []
+        for i, anchor in enumerate(anchors):
+            start = i * (nodes + 1)
+            tokens, _, parents = meta[:, start : start + nodes + 1].tolist()
+            tree = unpack_tree(tokens, [-1] + [p - start for p in parents[1:]], nodes, 512)
+            trees.append(tree)
+            marginal = candidates[i * width : (i + 1) * width].tolist()
+            reference = parallel_tree(anchor, marginal, nodes, stops)
+
+            def paths(t):
+                return {tuple(t.tokens[j] for j in t.path(row)) for row in range(nodes + 1)}
+
+            assert paths(tree) == paths(reference)
+        expected = pack_inputs(pack(trees, rows, history, prefixes), 53)
+        assert torch.equal(data.cpu(), expected)
+
+
 def test_repair_device_path_matches_tree_walk():
     """All path lengths, including sibling skips and coincidental bonus matches."""
     import random
