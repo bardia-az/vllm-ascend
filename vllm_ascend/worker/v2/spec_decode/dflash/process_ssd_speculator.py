@@ -349,7 +349,17 @@ class ProcessDFlexSSDSpeculator(DFlexSSDSpeculator):
             self.process.send_context([*payload, False, False], raw)
             self._feature_buffer, self._spare_features = self._spare_features, self._feature_buffer
             return DraftStep(req, hit)
-        seq = self.process.request("step", [*payload, blind, defer], raw)
+        command = [*payload, blind, defer]
+        # A repair worker can resolve an outstanding lookup on the same
+        # ordered channel as the committed features. The verified bonus
+        # is already in the header. Only its parent row is missing.
+        parent = getattr(self, "_lookup_parent", None)
+        if parent is not None:
+            self._lookup_parent = None
+            if not blind or not defer:
+                raise RuntimeError("Deferred DFlex lookup lost its reserved slots")
+            command.append(parent)
+        seq = self.process.request("step", command, raw)
         return DraftStep(req, hit, seq if blind else None, anchor, position, defer, width)
 
     def _deferred_width(self, position, stop_at, stops, staged_features):

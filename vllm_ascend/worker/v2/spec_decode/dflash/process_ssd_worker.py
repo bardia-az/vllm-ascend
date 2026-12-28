@@ -48,6 +48,9 @@ class DraftSession:
         self.worker = worker
         self.graphs = None
         self.fixed_width = False
+        self.overlap_lookup = False
+        self._prior = None
+        self._prepared = None
         self.request = None
         self.length = 0
         self.pages = DraftPages({})
@@ -74,6 +77,7 @@ class DraftSession:
                 with isolated_forward_context(), use_workspace_lane(1):
                     self.graphs = RepairDraft(worker, self.pages, DFlexTreeConfig(**repair), draft_graphs)
                     self.repair_width = self.graphs.fresh_width
+                    self.overlap_lookup = self.graphs.policy.overlap_lookup
         elif draft_graphs:
             from .ssd_graph import SSDDraftGraphs
 
@@ -81,8 +85,46 @@ class DraftSession:
                 with isolated_forward_context(), use_workspace_lane(1):
                     self.graphs = SSDDraftGraphs(worker, self.pages)
 
+    def _lookup(self, req, old, parent, anchor, width):
+        prior, self._prior = self._prior, None
+        if prior is None or prior[:2] != (req, old):
+            raise RuntimeError("Stale DFlex repair lookup")
+        reason = "miss_row"
+        for row, token, ids, parents in prior[2]:
+            if row != parent:
+                continue
+            reason = "miss_token"
+            if token != anchor:
+                continue
+            if not ids or ids[0] != anchor:
+                raise RuntimeError("DFlex successor does not start at the verified exit")
+            # A placeholder batch cannot shrink on the worker. Regenerate
+            # a fresh tree if the matched forecast cannot fill the slots.
+            if len(ids) <= width:
+                return None, "short_successor"
+            return (ids[1 : width + 1], parents[: width + 1]), "hits"
+        return None, reason
+
+    def prime(self, payload, proposal):
+        """Start work while the target stages the returned proposal."""
+        if not self.overlap_lookup or not payload[9]:
+            return
+        req, position, anchor = payload[0], payload[2], payload[5]
+        tokens, parents = proposal[:2]
+        ids = [anchor, *tokens]
+        trees = self.graphs.prepare(position, ids, parents, self.stops, Event())
+        self._prepared = [req, position, ids, parents], trees
+
     def step(self, payload, raw):
-        req, old, end, cols, combine, anchor, stop_at, stops, blind, fixed_width = payload
+        if len(payload) not in (10, 11):
+            raise RuntimeError("Unexpected DFlex context header")
+        req, old, end, cols, combine, anchor, stop_at, stops, blind, fixed_width = payload[:10]
+        queued = len(payload) == 11
+        if queued and not (self.overlap_lookup and old and blind and fixed_width):
+            raise RuntimeError("Invalid deferred DFlex repair step")
+        self._prepared = None
+        if not queued:
+            self._prior = None
         if old == 0:
             self.request, self.length = req, 0
         if req != self.request or old != self.length or not old < end <= self.worker.max_model_len:
@@ -107,7 +149,12 @@ class DraftSession:
             draft_end = end + 1 + width if fixed_width else stop_at
             if self.repair_width:
                 draft_end = min(draft_end, stop_at, w.max_model_len)
-            draft_stops = set() if fixed_width else self.stops
+            draft_stops = set() if fixed_width and not self.repair_width else self.stops
+            if queued:
+                proposal, outcome = self._lookup(req, old, payload[10], anchor, draft_end - end - 1)
+                if proposal is None:
+                    proposal = self.graphs.fresh(anchor, end, draft_end, draft_stops)
+                return (*proposal, outcome)
             if self.graphs is not None:
                 return self.graphs.fresh(anchor, end, draft_end, draft_stops)
             (proposal,) = w._draft_misses([(0, anchor, end, self.pages, draft_end, draft_stops)])
@@ -119,7 +166,15 @@ class DraftSession:
             req, position, tokens, parents = payload
             if req != self.request or position != self.length:
                 raise RuntimeError("DFlex tree scoring received stale draft context")
-            return self.graphs.prepare(position, tokens, parents, self.stops, deadline)
+            # A clipped schedule or changed tree must invalidate lookahead.
+            prepared, self._prepared = self._prepared, None
+            if prepared is not None and prepared[0] == payload:
+                trees = prepared[1]
+            else:
+                trees = self.graphs.prepare(position, tokens, parents, self.stops, deadline)
+            if self.overlap_lookup:
+                self._prior = req, position, trees
+            return trees
         req, values = payload
         chain = Chain(**values)
         if req != self.request or chain.position != self.length:
@@ -154,6 +209,7 @@ def serve(wrapper, connection, draft_graphs, repair=None):
     pending = {}
 
     def execute(seq, op, payload, extra):
+        proposal = None
         try:
             if op == "score":
                 send(connection, [seq, "ok", session.score(payload, extra)])
@@ -164,6 +220,10 @@ def serve(wrapper, connection, draft_graphs, repair=None):
         except Exception as exc:
             send(connection, [seq, "error", repr(exc)])
             raise
+        if proposal is not None:
+            # Surface a failure through the ordered worker future, never
+            # as a second reply to the already acknowledged step.
+            session.prime(payload, proposal)
 
     try:
         while True:

@@ -352,6 +352,68 @@ def worker():
     return spec, SimpleNamespace(req_ids=["r"], num_computed_tokens_np=[8])
 
 
+def test_queued_lookup_validates_key_and_reservation(worker):
+    spec, batch = worker
+    spec.policy.repair.overlap_lookup = True
+    spec.policy.repair.fresh_topk = 4
+    spec.fresh_width = spec.capacity
+    spec._stage_commit = spec.defer_repair = True
+    spec.requests["r"] = (30, set())
+    spec.max_model_len = 64
+    spec.process.peek.return_value = None
+    spec._match_ssd_verification(batch, [[2, 3, 5]])
+    spec.process.result.assert_not_called()
+    assert spec._lookup_parent == 3
+    assert spec.repair_stats["queued_lookups"] == 1
+    session = object.__new__(DraftSession)
+    forecasts = ("r", 8, spec.process.result.return_value)
+    session._prior = forecasts
+    assert session._lookup("r", 8, 3, 5, 2) == (([19, 18], [-1, 0, 1]), "hits")
+    with pytest.raises(RuntimeError, match="Stale"):
+        session._lookup("r", 8, 3, 5, 2)
+    for row, token, reason in ((0, 5, "miss_row"), (3, 6, "miss_token"), (1, 5, "short_successor")):
+        session._prior = forecasts
+        assert session._lookup("r", 8, row, token, 2) == (None, reason)
+
+
+def test_deferred_repair_can_exclude_stops_only_if_all_slots_fit(worker):
+    spec, _ = worker
+    spec.policy.repair.fresh_topk = 4
+    spec.num_speculative_steps = 2
+    spec.fresh_width = spec.capacity = 7
+    spec.max_model_len = 64
+    spec.defer_repair = True
+    assert spec._deferred_width(5, 20, {50}, None) == 0
+    spec.policy.repair.overlap_lookup = True
+    assert spec._deferred_width(5, 20, {50}, None) == 7
+    assert spec._deferred_width(5, 9, {50}, None) == 3
+    # Two choices and two levels guarantee just 2 + 4 rows.
+    assert spec._deferred_width(5, 20, {50, 51}, None) == 0
+    spec.fresh_width = spec.capacity = 6
+    assert spec._deferred_width(5, 20, {50, 51}, None) == 6
+    assert spec._deferred_width(5, 20, {50, 51, 52}, None) == 0
+    assert spec._deferred_width(63, 80, {50}, None) == 0
+
+
+def test_exact_tree_required_for_worker_lookahead():
+    session = object.__new__(DraftSession)
+    session.request, session.length = "r", 12
+    session.overlap_lookup = True
+    session.graphs = Mock()
+    session.stops = set()
+    payload = ["r", 9, 12, 1, True, 19, 30, [], True, True]
+    proposal = ([2, 3], [-1, 0, 1])
+    session.prime(payload, proposal)
+    session.score(["r", 12, [19, 2, 3], [-1, 0, 1]], None)
+    assert session.graphs.prepare.call_count == 1
+    session.prime(payload, proposal)
+    session.score(["r", 12, [19, 2], [-1, 0]], None)
+    assert session.graphs.prepare.call_count == 3
+    session.prime(payload, proposal)
+    session.score(["r", 12, [19, 2, 3], [-1, 0, 0]], None)
+    assert session.graphs.prepare.call_count == 5
+
+
 def test_same_depth_and_bonus_use_actual_parent_and_trim_budget(worker):
     spec, batch = worker
     spec.requests["r"] = (13, {99})

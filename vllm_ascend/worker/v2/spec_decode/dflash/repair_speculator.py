@@ -326,7 +326,18 @@ class RepairTreeSpeculator(ProcessDFlexSSDSpeculator):
         return TreeProposal(proposal.position, tree)
 
     def _deferred_width(self, position, stop_at, stops, staged_features):
-        if not self.defer_repair or stops:
+        if not self.defer_repair:
+            return 0
+        if stops:
+            # No placeholder can shrink after scheduling. Bound the number
+            # of legal edges assuming every stop is in every marginal.
+            policy = self.policy.repair
+            choices = min(policy.fresh_topk, self.vocab_size) - len(stops)
+            if not policy.overlap_lookup or choices < 2:
+                return 0
+            if self.capacity > sum(choices**i for i in range(1, self.num_speculative_steps + 1)):
+                return 0
+        if position + 1 >= self.max_model_len:
             return 0
         available = min(stop_at, self.max_model_len) - position - 1
         if self.policy.repair.fresh_topk > 1:
@@ -345,7 +356,18 @@ class RepairTreeSpeculator(ProcessDFlexSSDSpeculator):
         ):
             raise RuntimeError("Deferred repair tree does not match the scheduled prefix")
         self._deferred_step = None
-        tokens, parents = self.process.result(step.fresh_seq)
+        reply = self.process.result(step.fresh_seq)
+        # DraftProcess.result drains the preceding prefetched score and
+        # propagates its errors before consuming the ordered step reply.
+        if len(reply) == 3:
+            tokens, parents, outcome = reply
+            if not self.policy.repair.overlap_lookup or outcome not in (
+                "hits", "miss_row", "miss_token", "short_successor",
+            ):
+                raise RuntimeError("Unexpected deferred DFlex outcome")
+            self.repair_stats[outcome] += 1
+        else:
+            tokens, parents = reply
         if len(tokens) != reserved or parents is None:
             raise RuntimeError("Invalid deferred repair tree size")
         tree = unpack_tree([step.anchor, *tokens], parents, self.capacity, self.vocab_size)
@@ -409,6 +431,22 @@ class RepairTreeSpeculator(ProcessDFlexSSDSpeculator):
         if terminal or self.policy.repair.late == "chain":
             # A cancellation is a stage-boundary deadline, never a kernel abort.
             self.process.request("cancel", seq)
+        if (
+            self.policy.repair.overlap_lookup and not terminal and self._stage_commit
+            and self._deferred_width(position, end, stops, None)
+            and self.process.peek(seq) is None
+        ):
+            # The target has already accepted this exact path. The next
+            # scheduler step only needs its proposal width. Let the worker
+            # resolve the key and draft on a miss while the target prepares
+            # that step. Ready scores keep the normal short-proposal path.
+            last, _ = committed_exit(tree, emitted)
+            if self._device_selection:
+                self.committed_path = tree.path(last)
+            self._lookup_parent = last
+            self.repair_stats["lookups"] += 1
+            self.repair_stats["queued_lookups"] += 1
+            return
         candidates = self.process.result(seq)
         if terminal:
             self.terminal.add(req)
