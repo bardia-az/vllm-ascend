@@ -7,7 +7,9 @@ from pathlib import Path
 
 import torch
 from vllm.platforms import current_platform
-from vllm.v1.spec_decode.dflex_repair import Scores, chain, pack, parallel_tree, repair_fresh, successors, unpack_tree
+from vllm.v1.spec_decode.dflex_repair import (
+    Forest, Scores, chain, pack, parallel_tree, repair_fresh, successors, unpack_tree,
+)
 
 from .ssd_graph import _DraftStage
 from .tree_attention import PagedTreeMask, TreeAttention, TreeSegment
@@ -28,6 +30,32 @@ def pack_inputs(layout, position):
         for j in visible:
             raw[offset + i * columns + j] = 1
     return torch.frombuffer(raw, dtype=torch.uint8)
+
+
+def pack_chains(tokens, prefixes, width, size, previous, mask):
+    """Pack parallel placeholders directly without constructing temporary trees."""
+    ids, depths, visible, parents, starts = [], [], [], [], []
+    for token, path in zip(tokens, prefixes, strict=True):
+        if any(not 0 <= i < previous for i in path):
+            raise ValueError("Invalid DFlex private history")
+        start = len(ids)
+        starts.append(start)
+        ids.extend([token] + [mask] * (width - 1))
+        depths.extend(range(len(path), len(path) + width))
+        parents.append(start)
+        parents.extend(range(start, start + width - 1))
+        row = path
+        for i in range(previous + start, previous + start + width):
+            row = [*row, i]
+            visible.append(row)
+    if len(ids) > size:
+        raise ValueError("Packed DFlex row budget exceeded")
+    for i in range(len(ids), size):
+        ids.append(0)
+        depths.append(0)
+        visible.append([previous + i])
+        parents.append(i)
+    return Forest(ids, depths, visible, parents, starts, previous)
 
 
 def draft_vocabulary(path, limit, size, device):
@@ -101,6 +129,7 @@ class RepairDraft:
                 self.short_head = weight.index_select(0, self.vocab).contiguous()
         self.tables = {name: pages.device[gid] for name, gid in worker.layer_groups.items()}
         self.buffers = {}
+        self.staging = {}
         self.graphs = {}
         self.context_update = None
         self.banks = {}
@@ -162,7 +191,8 @@ class RepairDraft:
                 self.context_update = _DraftStage(self._write_context, worker.side, update, pool)
             for stage, rows in self.sizes.items():
                 layout = pack([], rows, self.history[stage])
-                self.buffers[stage] = pack_inputs(layout, 1).to(worker.device)
+                self.staging[stage] = pack_inputs(layout, 1).pin_memory()
+                self.buffers[stage] = self.staging[stage].to(worker.device)
                 graph = _DraftStage(
                     lambda name=stage: self._forward(name, self.buffers[name], None), worker.side, update, pool
                 )
@@ -279,16 +309,24 @@ class RepairDraft:
         fits = not self.masks or self.position + self.max_private <= self.worker.max_model_len
         return bool(self.graphs) and self.stop_slots == _CAPTURE_STOP_SLOTS and fits
 
-    def _stage(self, stage, layout):
+    def _stage(self, stage, layout, *, defer_mask=False):
         # Stage and replay use the same stream. A blocking upload here also
         # waits for the preceding context graph or mask update to finish.
-        data = pack_inputs(layout, self.position).pin_memory()
+        # Each stage has a dedicated host slot. Its previous upload was
+        # drained by the corresponding score or token readback, including
+        # the linked spines/secondary pair, before we reuse it.
+        data = self.staging[stage]
+        data.copy_(pack_inputs(layout, self.position))
         self.buffers[stage].copy_(data, non_blocking=True)
+        if not defer_mask:
+            self._stage_mask(stage)
+        return self.graphs[stage]
+
+    def _stage_mask(self, stage):
         if self.masks:
             mask = self.masks[stage]
             visible = self.buffers[stage][(1 + 3 * mask.rows) * 8 :].view(torch.bool).view(mask.rows, -1)
             mask.stage(self.position, visible)
-        return self.graphs[stage]
 
     def _replay(self, stage, runner):
         mask = self.masks.get(stage)
@@ -329,7 +367,7 @@ class RepairDraft:
                 predictions.append([int(row[-1]) for row in values[start + 1 : start + length]])
             for row in values[start : start + length]:
                 edge.append(row[0])
-                top.append([(int(t), p) for p, t in zip(row[1 : k + 1], row[k + 1 : 2 * k + 1], strict=True)])
+                top.append(list(zip(map(int, row[k + 1 : 2 * k + 1]), row[1 : k + 1], strict=True)))
             scores.append(Scores(top, edge))
         return scores
 
@@ -362,17 +400,17 @@ class RepairDraft:
 
     def refill(self, bank, prefixes, tokens, width):
         stage = "tails" if bank.previous else "spines"
-        masks = [self.worker.parallel_drafting_token_id] * (width - 1)
-        trees = [chain(token, masks, ()) for token in tokens]
-        layout = pack(trees, self.sizes[stage], bank.previous + len(bank.tokens), prefixes)
+        layout = pack_chains(
+            tokens, prefixes, width, self.sizes[stage], bank.previous + len(bank.tokens),
+            self.worker.parallel_drafting_token_id,
+        )
         output = self._run(stage, layout)
         return output.view(-1, width, *output.shape[1:])[: len(tokens)].tolist()
 
     def fresh(self, anchor, position, stop_at, stops):
         self.position = position
         self.stop_slots = max(_CAPTURE_STOP_SLOTS, len(stops))
-        masks = [self.worker.parallel_drafting_token_id] * (self.width - 1)
-        layout = pack([chain(anchor, masks, ())], self.width)
+        layout = pack_chains([anchor], [[]], self.width, self.width, 0, self.worker.parallel_drafting_token_id)
         tokens = self._run("fresh", layout).tolist()
         limit = min(self.capacity, stop_at - position - 1)
         if self.policy.fresh_topk > 1:

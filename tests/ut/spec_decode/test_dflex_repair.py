@@ -16,6 +16,7 @@ from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_worker import DraftSes
 from vllm_ascend.worker.v2.spec_decode.dflash.repair_draft import (
     RepairDraft,
     draft_vocabulary,
+    pack_chains,
     pack_inputs,
     score_table,
 )
@@ -250,6 +251,17 @@ def test_page_replay_resets_padding_without_exposing_a_future_or_another_page():
     unrelated = SimpleNamespace(tasks=[SimpleNamespace(provider=object())])
     assert not mask.can_reuse(unrelated, length)
     assert not mask.can_reuse(unrelated, length)
+
+
+@pytest.mark.parametrize("width", [1, 8, 15, 16, 20])
+def test_packed_placeholders_match_generic_forest(width):
+    tokens = [53, 76]
+    histories = [[0, 1, 4], [0, 3, 7, 9]]
+    trees = [chain(t, [101] * (width - 1), ()) for t in tokens]
+    expected = pack(trees, width * 3, 12, histories)
+    actual = pack_chains(tokens, histories, width, width * 3, 12, 101)
+    assert actual == expected
+    assert torch.equal(pack_inputs(actual, 97), pack_inputs(expected, 97))
 
 
 def test_ancestor_and_parent_indices_survive_packing():
