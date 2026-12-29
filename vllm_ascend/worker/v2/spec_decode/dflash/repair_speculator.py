@@ -337,9 +337,11 @@ class RepairTreeSpeculator(ProcessDFlexSSDSpeculator):
                 return 0
             if self.capacity > sum(choices**i for i in range(1, self.num_speculative_steps + 1)):
                 return 0
-        if position + 1 >= self.max_model_len:
+        if position + 1 >= min(stop_at, self.max_model_len):
             return 0
-        available = min(stop_at, self.max_model_len) - position - 1
+        # Siblings need KV slots, but only a single path spends output tokens.
+        limit = self.max_model_len if self.policy.repair.full_verify_width and not stops else stop_at
+        available = min(limit, self.max_model_len) - position - 1
         if self.policy.repair.fresh_topk > 1:
             return min(self.fresh_width, max(0, available))
         return self.fresh_width if available >= self.fresh_width else 0
@@ -431,15 +433,18 @@ class RepairTreeSpeculator(ProcessDFlexSSDSpeculator):
         if terminal or self.policy.repair.late == "chain":
             # A cancellation is a stage-boundary deadline, never a kernel abort.
             self.process.request("cancel", seq)
+        # Stop-free deferred tails live only in the worker, even for a ready
+        # score. The committed features can also travel via the blocking copy.
+        lazy = self.policy.repair.lazy_tail_trees and not stops
         if (
-            self.policy.repair.overlap_lookup and not terminal and self._stage_commit
+            self.policy.repair.overlap_lookup and not terminal and (self._stage_commit or lazy)
             and self._deferred_width(position, end, stops, None)
-            and self.process.peek(seq) is None
+            and (lazy or self.process.peek(seq) is None)
         ):
             # The target has already accepted this exact path. The next
             # scheduler step only needs its proposal width. Let the worker
             # resolve the key and draft on a miss while the target prepares
-            # that step. Ready scores keep the normal short-proposal path.
+            # that step. Eager ready scores keep the short-proposal path.
             last, _ = committed_exit(tree, emitted)
             if self._device_selection:
                 self.committed_path = tree.path(last)
@@ -455,7 +460,8 @@ class RepairTreeSpeculator(ProcessDFlexSSDSpeculator):
         if self._device_selection:
             self.committed_path = tree.path(last)
         self.repair_stats["lookups"] += 1
-        budget = min(self.capacity, end - position - 1)
+        limit = self.max_model_len if self.policy.repair.full_verify_width and not stops else end
+        budget = min(self.capacity, limit - position - 1)
         matched = False
         for parent, predicted, tokens, parents in candidates:
             if (parent, predicted) != (last, token):

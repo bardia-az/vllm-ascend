@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import torch
 from vllm.forward_context import isolated_forward_context
+from vllm.v1.spec_decode.dflex_repair import DeferredTail
 from vllm.v1.spec_decode.dflex_ssd import match_successor
 from vllm.v1.spec_decode.dflex_tree import truncate_at_stop
 from vllm.v1.worker.workspace import use_workspace_lane
@@ -43,6 +44,7 @@ def prepare_matches(proposal, branches, capacity, remaining, stops):
 
 class DraftSession:
     repair_width: int | None = None
+    defer_tails = False
 
     def __init__(self, worker, *, draft_graphs=False, repair=None):
         self.worker = worker
@@ -96,6 +98,9 @@ class DraftSession:
             reason = "miss_token"
             if token != anchor:
                 continue
+            if isinstance(ids, DeferredTail):
+                tree = ids.expand()
+                ids, parents = tree.tokens, tree.parents
             if not ids or ids[0] != anchor:
                 raise RuntimeError("DFlex successor does not start at the verified exit")
             # A placeholder batch cannot shrink on the worker. Regenerate
@@ -112,7 +117,7 @@ class DraftSession:
         req, position, anchor = payload[0], payload[2], payload[5]
         tokens, parents = proposal[:2]
         ids = [anchor, *tokens]
-        trees = self.graphs.prepare(position, ids, parents, self.stops, Event())
+        trees = self.graphs.prepare(position, ids, parents, self.stops, Event(), defer_tails=self.defer_tails)
         self._prepared = [req, position, ids, parents], trees
 
     def step(self, payload, raw):
@@ -142,13 +147,20 @@ class DraftSession:
         self.length = end
         self.stop_at, self.stops = stop_at, set(stops)
         self.fixed_width = fixed_width
+        if self.repair_width:
+            self.defer_tails = (
+                self.overlap_lookup and fixed_width and not self.stops and self.graphs.policy.lazy_tail_trees
+            )
         if blind:
             # A predicted stop is tentative. Return the entire block for the
             # target to verify, retaining the actual limits for SSD scoring.
             width = self.repair_width or w.num_speculative_steps
             draft_end = end + 1 + width if fixed_width else stop_at
             if self.repair_width:
-                draft_end = min(draft_end, stop_at, w.max_model_len)
+                if fixed_width and self.graphs.policy.full_verify_width and not self.stops:
+                    draft_end = min(draft_end, w.max_model_len)
+                else:
+                    draft_end = min(draft_end, stop_at, w.max_model_len)
             draft_stops = set() if fixed_width and not self.repair_width else self.stops
             if queued:
                 proposal, outcome = self._lookup(req, old, payload[10], anchor, draft_end - end - 1)
@@ -171,9 +183,14 @@ class DraftSession:
             if prepared is not None and prepared[0] == payload:
                 trees = prepared[1]
             else:
-                trees = self.graphs.prepare(position, tokens, parents, self.stops, deadline)
+                trees = self.graphs.prepare(
+                    position, tokens, parents, self.stops, deadline, defer_tails=self.defer_tails
+                )
             if self.overlap_lookup:
                 self._prior = req, position, trees
+                if self.defer_tails:
+                    # Predictions stay in the child. Only the selected tree crosses IPC.
+                    return []
             return trees
         req, values = payload
         chain = Chain(**values)

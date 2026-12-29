@@ -402,6 +402,14 @@ class DFlexTreeSpeculator(AscendDFlashSpeculator):
                 repairs = self.repair_coverage.pop(batch.req_ids[idx])
                 original_gain = len(path) - 1 - repairs.matching_depth(tree.tokens[j] for j in path[1:])
             end, stops = self.requests[batch.req_ids[idx]]
+            if self.paged_verification and self.policy.repair.full_verify_width and not stops:
+                # Reserve the last output for the sampler's prediction from
+                # its parent. The sentinel below stops any further matches.
+                remaining = end - int(batch.num_computed_tokens_np[idx]) - 1
+                if remaining <= 0:
+                    raise RuntimeError("DFlex verification has no remaining output tokens")
+                if len(path) > remaining:
+                    path = path[:remaining]
             if len(path) > 1 and (
                 tree.tokens[path[-1]] in stops or batch.num_computed_tokens_np[idx] + len(path) >= end
             ):

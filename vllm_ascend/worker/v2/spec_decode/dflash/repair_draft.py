@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 from vllm.platforms import current_platform
 from vllm.v1.spec_decode.dflex_repair import (
-    Forest, Scores, chain, pack, parallel_tree, repair_fresh, successors, unpack_tree,
+    DeferredTail, Forest, Scores, chain, pack, parallel_tree, repair_fresh, successors, unpack_tree,
 )
 
 from .ssd_graph import _DraftStage
@@ -35,7 +35,10 @@ def pack_inputs(layout, position):
 def pack_chains(tokens, prefixes, width, size, previous, mask):
     """Pack parallel placeholders directly without constructing temporary trees."""
     ids, depths, visible, parents, starts = [], [], [], [], []
-    for token, path in zip(tokens, prefixes, strict=True):
+    widths = [width] * len(tokens) if isinstance(width, int) else width
+    for token, path, width in zip(tokens, prefixes, widths, strict=True):
+        if width < 1:
+            raise ValueError("Empty DFlex refill slot")
         if any(not 0 <= i < previous for i in path):
             raise ValueError("Invalid DFlex private history")
         start = len(ids)
@@ -102,9 +105,10 @@ class RepairDraft:
         self.worker = worker
         self.policy = policy = config.repair
         self.width = width = worker.num_speculative_steps
+        self.spine_width = policy.spine_width or width
         self.capacity = config.node_capacity(width)
         self.tree_handoff = self._supports_frontier(policy) and policy.rescore_nodes <= sum(
-            min(policy.spine_topk, worker.vocab_size) ** i for i in range(1, width + 1)
+            min(policy.spine_topk, worker.vocab_size) ** i for i in range(1, self.spine_width + 1)
         )
         self.fresh_width = self.capacity if policy.fresh_topk > 1 else width
         self.int8_head = None
@@ -147,11 +151,11 @@ class RepairDraft:
         self.context_update = None
         self.banks = {}
         self.stop_slots = _CAPTURE_STOP_SLOTS
-        self.sizes = {"fresh": width, "primary": self.capacity + 1, "spines": policy.futures * width}
+        self.sizes = {"fresh": width, "primary": self.capacity + 1, "spines": policy.futures * self.spine_width}
         if policy.repairs:
             self.sizes["secondary"] = policy.futures * ((policy.rescore_nodes or width) + 1)
             if policy.tail:
-                self.sizes["tails"] = policy.repairs * policy.tail
+                self.sizes["tails"] = policy.tail_budget or policy.repairs * policy.tail
         if max(self.sizes.values()) > worker.max_num_tokens:
             raise ValueError("Increase max_num_batched_tokens to fit the packed DFlex repair passes")
         if worker.model.model.dflex_prefix_mode not in ("ar_fusion", "ar_fusion_shared"):
@@ -419,7 +423,7 @@ class RepairDraft:
         """Queue both middle passes before reading the scores or draft IDs."""
         if not self._use_graph():
             return None
-        width = self.width
+        width = self.spine_width
         if stops:
             # Reserve a full tree only if every marginal has enough legal
             # choices, even when all stop tokens occur in its top-k.
@@ -462,6 +466,10 @@ class RepairDraft:
             self.worker.parallel_drafting_token_id,
         )
         output = self._run(stage, layout)
+        if isinstance(width, list):
+            # One readback, even with different lengths. Never include padded rows.
+            values = output.tolist()
+            return [values[start : start + n] for start, n in zip(layout.starts, width, strict=True)]
         return output.view(-1, width, *output.shape[1:])[: len(tokens)].tolist()
 
     def fresh(self, anchor, position, stop_at, stops):
@@ -482,12 +490,17 @@ class RepairDraft:
         finally:
             self.banks = self.captured_banks.copy()
 
-    def prepare(self, position, tokens, parents, stops, deadline):
+    def prepare(self, position, tokens, parents, stops, deadline, *, defer_tails=False):
         self.position = position
         self.stop_slots = max(_CAPTURE_STOP_SLOTS, len(stops))
         tree = unpack_tree(tokens, parents, self.capacity, self.worker.vocab_size)
         try:
-            trees = successors(self, self.policy, tree, stops, deadline.is_set, self.capacity)
-            return [[row, token, t.tokens, t.parents] for (row, token), t in trees.items()]
+            trees = successors(
+                self, self.policy, tree, stops, deadline.is_set, self.capacity, defer_tails=defer_tails
+            )
+            return [
+                [row, token, t, None] if isinstance(t, DeferredTail) else [row, token, t.tokens, t.parents]
+                for (row, token), t in trees.items()
+            ]
         finally:
             self.banks = self.captured_banks.copy()

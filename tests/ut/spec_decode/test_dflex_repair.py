@@ -9,7 +9,7 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.config.speculative import DFlexTreeConfig
-from vllm.v1.spec_decode.dflex_repair import chain, pack
+from vllm.v1.spec_decode.dflex_repair import DeferredTail, chain, pack
 
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_speculator import DraftStep, TreeProposal, use_draft_graphs
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_worker import DraftSession
@@ -281,6 +281,23 @@ def test_packed_placeholders_match_generic_forest(width):
     assert torch.equal(pack_inputs(actual, 97), pack_inputs(expected, 97))
 
 
+def test_variable_refills_isolate_histories_and_drop_graph_padding():
+    draft = object.__new__(RepairDraft)
+    draft.worker = SimpleNamespace(parallel_drafting_token_id=101)
+    draft.sizes = {"tails": 8}
+    bank = pack([chain(1, [2], ())], 4, 3, [[0]])
+    paths = [[0, 3, 4], [1, 2]]
+    draft._run = Mock(return_value=torch.arange(8))
+    rows = draft.refill(bank, paths, [53, 76], [2, 4])
+    assert rows == [[0, 1], [2, 3, 4, 5]]
+    expected = pack([chain(53, [101], ()), chain(76, [101] * 3, ())], 8, 7, paths)
+    draft._run.assert_called_once_with("tails", expected)
+    for invalid in ([2], [2, 0], [4, 5]):
+        with pytest.raises(ValueError):
+            draft.refill(bank, paths, [53, 76], invalid)
+    assert draft._run.call_count == 1
+
+
 def test_ancestor_and_parent_indices_survive_packing():
     tree = chain(0, [1], ())
     tree.append(0, 2)
@@ -376,6 +393,53 @@ def test_queued_lookup_validates_key_and_reservation(worker):
         assert session._lookup("r", 8, row, token, 2) == (None, reason)
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_ready_lazy_score_still_queues_the_verified_parent(worker, staged):
+    spec, batch = worker
+    spec.policy.repair.overlap_lookup = spec.policy.repair.lazy_tail_trees = True
+    spec.policy.repair.fresh_topk = 4
+    spec.fresh_width = spec.capacity
+    spec._stage_commit = staged
+    spec.defer_repair = True
+    spec.requests["r"] = (30, set())
+    spec.max_model_len = 64
+    spec.process.peek.return_value = []
+    spec._match_ssd_verification(batch, [[2, 3, 5]])
+    spec.process.result.assert_not_called()
+    assert spec._lookup_parent == 3
+    assert spec.repair_stats["queued_lookups"] == 1
+
+
+def test_lazy_predictions_stay_local_and_expand_only_on_exact_lookup(monkeypatch):
+    session = object.__new__(DraftSession)
+    session.overlap_lookup = session.defer_tails = True
+    session.request, session.length = "r", 8
+    session.stops = set()
+    wrong = DeferredTail(5, [], 7, 0)
+    correct = DeferredTail(5, [[0.9, 0.1, 19, 18]], 7, 0)
+    payload = ["r", 8, [0, 1, 2, 3], [-1, 0, 1, 0]]
+    forecasts = [[1, 5, wrong, None], [3, 5, correct, None]]
+    expand = Mock(side_effect=DeferredTail.expand)
+    monkeypatch.setattr(DeferredTail, "expand", lambda tail: expand(tail))
+    for parent, token, reason in [(0, 5, "miss_row"), (3, 6, "miss_token"), (3, 5, "hits")]:
+        session._prepared = payload, forecasts
+        assert session.score(payload, None) == []
+        expand.assert_not_called()
+        proposal, outcome = session._lookup("r", 8, parent, token, 2)
+        assert outcome == reason
+    expand.assert_called_once_with(correct)
+    assert proposal == ([19, 18], [-1, 0, 0])
+    session._prior = "r", 8, forecasts
+    assert session._lookup("r", 8, 3, 5, 3) == (None, "short_successor")
+
+
+def test_lazy_policy_keeps_eager_stop_aware_reply(worker):
+    spec, batch = worker
+    spec.policy.repair.overlap_lookup = spec.policy.repair.lazy_tail_trees = True
+    spec._match_ssd_verification(batch, [[2, 3, 5]])
+    assert spec.outcomes["r"].tree.tokens == [5, 19, 18, 20]
+
+
 def test_deferred_repair_can_exclude_stops_only_if_all_slots_fit(worker):
     spec, _ = worker
     spec.policy.repair.fresh_topk = 4
@@ -395,6 +459,22 @@ def test_deferred_repair_can_exclude_stops_only_if_all_slots_fit(worker):
     assert spec._deferred_width(63, 80, {50}, None) == 0
 
 
+def test_full_width_keeps_model_and_stop_limits(worker):
+    spec, _ = worker
+    spec.defer_repair = True
+    spec.policy.repair.fresh_topk = 4
+    spec.policy.repair.overlap_lookup = True
+    spec.fresh_width = spec.capacity
+    spec.num_speculative_steps = 2
+    spec.max_model_len = 64
+    assert spec._deferred_width(5, 7, set(), None) == 1
+    spec.policy.repair.full_verify_width = True
+    assert spec._deferred_width(5, 7, set(), None) == 7
+    assert spec._deferred_width(5, 7, {99}, None) == 1
+    assert spec._deferred_width(60, 62, set(), None) == 3
+    assert spec._deferred_width(5, 6, set(), None) == 0
+
+
 def test_exact_tree_required_for_worker_lookahead():
     session = object.__new__(DraftSession)
     session.request, session.length = "r", 12
@@ -412,6 +492,16 @@ def test_exact_tree_required_for_worker_lookahead():
     session.prime(payload, proposal)
     session.score(["r", 12, [19, 2, 3], [-1, 0, 0]], None)
     assert session.graphs.prepare.call_count == 5
+
+
+def test_full_width_retains_siblings_for_a_ready_hit(worker):
+    spec, batch = worker
+    spec.policy.repair.full_verify_width = True
+    spec.policy.repair.fresh_topk = 4
+    spec.max_model_len = 64
+    spec.requests["r"] = (13, set())
+    spec._match_ssd_verification(batch, [[2, 3, 5]])
+    assert spec.outcomes["r"].tree.tokens == [5, 19, 18, 20]
 
 
 def test_same_depth_and_bonus_use_actual_parent_and_trim_budget(worker):
@@ -452,6 +542,21 @@ def test_straight_proposal_is_already_in_rejection_sampler_order(worker):
     logits = Mock()
     spec.select_target_path(batch, logits)
     logits.argmax.assert_not_called()
+
+
+@pytest.mark.parametrize("remaining", [1, 2, 3])
+def test_full_width_caps_a_matching_path_before_rejection_sampling(worker, remaining):
+    spec, batch = worker
+    spec.policy.repair.full_verify_width = True
+    spec.policy.repair.fresh_topk = 4
+    spec.requests["r"] = (8 + 1 + remaining, set())
+    spec.active = [(0, 0, 5, chain(0, [1, 2, 3, 4], ()))]
+    spec.tree_profile, spec.gather = None, None
+    batch.input_ids = torch.arange(5)
+    batch.cu_num_logits_np = [0, 5]
+    spec.select_target_path(batch, torch.eye(6)[[1, 2, 3, 4, 5]])
+    assert batch.input_ids[:remaining].tolist() == list(range(remaining))
+    assert batch.input_ids[remaining] != remaining
 
 
 def test_terminal_chain_reserves_the_last_target_token(worker):
