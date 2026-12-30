@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import torch
 from vllm.forward_context import isolated_forward_context
-from vllm.v1.spec_decode.dflex_repair import DeferredTail
+from vllm.v1.spec_decode.dflex_repair import DeferredCorrection, DeferredTail
 from vllm.v1.spec_decode.dflex_ssd import match_successor
 from vllm.v1.spec_decode.dflex_tree import truncate_at_stop
 from vllm.v1.worker.workspace import use_workspace_lane
@@ -98,7 +98,7 @@ class DraftSession:
             reason = "miss_token"
             if token != anchor:
                 continue
-            if isinstance(ids, DeferredTail):
+            if isinstance(ids, (DeferredTail, DeferredCorrection)):
                 tree = ids.expand()
                 ids, parents = tree.tokens, tree.parents
             if not ids or ids[0] != anchor:
@@ -149,7 +149,10 @@ class DraftSession:
         self.fixed_width = fixed_width
         if self.repair_width:
             self.defer_tails = (
-                self.overlap_lookup and fixed_width and not self.stops and self.graphs.policy.lazy_tail_trees
+                self.overlap_lookup
+                and fixed_width
+                and self.graphs.policy.lazy_tail_trees
+                and (not self.stops or self.graphs.policy.lazy_repair_trees)
             )
         if blind:
             # A predicted stop is tentative. Return the entire block for the

@@ -3,12 +3,22 @@
 
 import json
 from array import array
+from itertools import combinations_with_replacement
 from pathlib import Path
 
 import torch
 from vllm.platforms import current_platform
 from vllm.v1.spec_decode.dflex_repair import (
-    DeferredTail, Forest, Scores, chain, pack, parallel_tree, repair_fresh, successors, unpack_tree,
+    DeferredCorrection,
+    DeferredTail,
+    Forest,
+    Scores,
+    chain,
+    pack,
+    parallel_tree,
+    repair_fresh,
+    successors,
+    unpack_tree,
 )
 
 from .ssd_graph import _DraftStage
@@ -61,6 +71,26 @@ def pack_chains(tokens, prefixes, width, size, previous, mask):
     return Forest(ids, depths, visible, parents, starts, previous)
 
 
+def _spine_indices(futures, budget, width, device):
+    """Precompute destinations after inserting a causal anchor before each chain."""
+    indices = {}
+    # Bound setup for larger configurations. Those use contiguous per-chain copies.
+    if futures > 4 or width > 15:
+        return indices
+    for count in range(1, futures + 1):
+        for lengths in combinations_with_replacement(range(1, width + 1), count):
+            if sum(lengths) != min(budget, count * width):
+                continue
+            # Ranked masses and rank-order tie breaks give nonincreasing widths.
+            widths = lengths[::-1]
+            positions = []
+            for i, n in enumerate(widths):
+                start = len(positions) + i + 1
+                positions.extend(range(start, start + n))
+            indices[widths] = torch.tensor(positions, dtype=torch.long, device=device)
+    return indices
+
+
 def draft_vocabulary(path, limit, size, device):
     """Map the approximate private head to full token IDs in both directions."""
     tokens = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -101,11 +131,14 @@ def score_table(logits, ids, parents, k, *, limited=False, vocab=None, inverse=N
 class RepairDraft:
     """Four fixed shapes. Only verified target features enter persistent pages."""
 
+    ar_topk = None
+
     def __init__(self, worker, pages, config, draft_graphs):
         self.worker = worker
         self.policy = policy = config.repair
         self.width = width = worker.num_speculative_steps
         self.spine_width = policy.spine_width or width
+        self.ar_topk = policy.ar_topk
         self.capacity = config.node_capacity(width)
         self.tree_handoff = self._supports_frontier(policy) and policy.rescore_nodes <= sum(
             min(policy.spine_topk, worker.vocab_size) ** i for i in range(1, self.spine_width + 1)
@@ -151,9 +184,15 @@ class RepairDraft:
         self.context_update = None
         self.banks = {}
         self.stop_slots = _CAPTURE_STOP_SLOTS
-        self.sizes = {"fresh": width, "primary": self.capacity + 1, "spines": policy.futures * self.spine_width}
+        self.sizes = {
+            "fresh": width,
+            "primary": self.capacity + 1,
+            "spines": policy.spine_budget or policy.futures * self.spine_width,
+        }
         if policy.repairs:
             self.sizes["secondary"] = policy.futures * ((policy.rescore_nodes or width) + 1)
+            if policy.spine_budget is not None:
+                self.sizes["secondary"] = policy.spine_budget + policy.futures
             if policy.tail:
                 self.sizes["tails"] = policy.tail_budget or policy.repairs * policy.tail
         if max(self.sizes.values()) > worker.max_num_tokens:
@@ -202,6 +241,10 @@ class RepairDraft:
                 for name in worker.model.get_draft_kv_cache_layer_names()
             ]
         if draft_graphs:
+            if policy.spine_budget is not None:
+                self.spine_indices = _spine_indices(
+                    policy.futures, policy.spine_budget, width, worker.device
+                )
             update = torch.npu.Stream(device=worker.device)
             pool = current_platform.graph_pool_handle()
             if self.context_data is not None:
@@ -266,7 +309,15 @@ class RepairDraft:
             )
         if self.short_head is not None:
             return torch.nn.functional.linear(hidden, self.short_head)
-        return self.worker.model.compute_logits(hidden)
+        logits = self.worker.model.compute_logits(hidden)
+        if (
+            self.policy.tail_allocation in ("harmonic", "calibrated")
+            and logits.shape[-1] != self.worker.vocab_size
+        ):
+            raise RuntimeError(
+                "Compact DFlex tails require full-vocabulary draft logits"
+            )
+        return logits
 
     def _forward(self, stage, data, context):
         w, policy = self.worker, self.policy
@@ -329,7 +380,7 @@ class RepairDraft:
             )
             count = policy.futures + policy.tail_futures + max_children + int(policy.lookup_tokens > 0)
         logits = self._logits(hidden)
-        k = min(logits.shape[-1], count + self.stop_slots)
+        k = min(logits.shape[-1], self.ar_topk or (count + self.stop_slots))
         table = score_table(
             logits, ids, parents, k, limited=self.short_head is not None, vocab=self.vocab, inverse=self.inverse,
             include_ids=stage == "secondary" and context is None and (not policy.rescore_nodes or self.tree_handoff),
@@ -391,7 +442,7 @@ class RepairDraft:
     def _scores(self, table, layout, count, lengths, predictions=None):
         tree_rows = bool(layout.previous and getattr(self, "tree_handoff", False) and self._use_graph())
         k = (table.shape[1] - 1 - 2 * tree_rows) // 2
-        if k < min(count, self.worker.vocab_size):
+        if k < min(count, self.ar_topk or count, self.worker.vocab_size):
             raise RuntimeError("DFlex shortlist is smaller than the requested exit budget")
         # This single readback is the boundary between AR and CPU ranking.
         values = table.tolist()
@@ -419,12 +470,12 @@ class RepairDraft:
             scores.append(Scores(top, edge))
         return scores
 
-    def refill_and_score(self, bank, prefixes, tokens, stops=()):
+    def refill_and_score(self, bank, prefixes, tokens, stops=(), *, widths=None):
         """Queue both middle passes before reading the scores or draft IDs."""
         if not self._use_graph():
             return None
         width = self.spine_width
-        if stops:
+        if stops and widths is None:
             # Reserve a full tree only if every marginal has enough legal
             # choices, even when all stop tokens occur in its top-k.
             k = min(self.policy.spine_topk, self.worker.vocab_size) - len(stops)
@@ -432,13 +483,18 @@ class RepairDraft:
                 return None
         previous = len(bank.tokens)
         mask = self.worker.parallel_drafting_token_id
-        spines = pack_chains(tokens, prefixes, width, self.sizes["spines"], previous, mask)
+        spines = pack_chains(
+            tokens, prefixes, widths or width, self.sizes["spines"], previous, mask
+        )
         first = self._stage("spines", spines)
         self._replay("spines", first)
         # Build the next layout while the parallel graph executes. All
         # writes to the secondary buffers share its ordered device stream.
         nodes = self.policy.rescore_nodes or width
-        secondary = pack_chains(tokens, prefixes, nodes + 1, self.sizes["secondary"], previous, mask)
+        lengths = [n + 1 for n in widths] if widths else [nodes + 1] * len(tokens)
+        secondary = pack_chains(
+            tokens, prefixes, lengths, self.sizes["secondary"], previous, mask
+        )
         second = self._stage("secondary", secondary, defer_mask=self.tree_handoff)
         count = len(tokens)
         if self.tree_handoff:
@@ -448,6 +504,20 @@ class RepairDraft:
                 first.output, self.buffers["secondary"], count, previous, nodes, self.policy.protect, width, stops
             )
             self._stage_mask("secondary")
+        elif widths:
+            size = self.sizes["secondary"]
+            ids = self.buffers["secondary"][:8 * (1 + size)].view(torch.long)[1:]
+            index = self.spine_indices.get(tuple(widths))
+            predictions = first.output.flatten()
+            if index is not None:
+                ids.index_copy_(0, index, predictions[:sum(widths)])
+            else:
+                offset = 0
+                for start, n in zip(secondary.starts, widths, strict=True):
+                    ids[start + 1 : start + 1 + n].copy_(
+                        predictions[offset : offset + n]
+                    )
+                    offset += n
         else:
             ids = self.buffers["secondary"][:8 * (1 + count * (width + 1))].view(torch.long)[1:]
             predictions = first.output.view(-1, width)[:count]
@@ -456,7 +526,9 @@ class RepairDraft:
         table, native, projected = second.output
         self.banks["secondary"] = native, projected
         drafts = []
-        scores = self._scores(table, secondary, self.policy.branches + self.policy.tips, [nodes + 1] * count, drafts)
+        scores = self._scores(
+            table, secondary, self.policy.branches + self.policy.tips, lengths, drafts
+        )
         return drafts, scores, secondary
 
     def refill(self, bank, prefixes, tokens, width):
@@ -499,7 +571,9 @@ class RepairDraft:
                 self, self.policy, tree, stops, deadline.is_set, self.capacity, defer_tails=defer_tails
             )
             return [
-                [row, token, t, None] if isinstance(t, DeferredTail) else [row, token, t.tokens, t.parents]
+                [row, token, t, None]
+                if isinstance(t, (DeferredTail, DeferredCorrection))
+                else [row, token, t.tokens, t.parents]
                 for (row, token), t in trees.items()
             ]
         finally:

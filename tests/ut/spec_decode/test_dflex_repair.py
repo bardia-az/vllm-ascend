@@ -9,12 +9,19 @@ import pytest
 import torch
 from vllm.config import CUDAGraphMode
 from vllm.config.speculative import DFlexTreeConfig
-from vllm.v1.spec_decode.dflex_repair import DeferredTail, chain, pack
+from vllm.v1.spec_decode.dflex_repair import (
+    DeferredCorrection,
+    DeferredTail,
+    Exit,
+    chain,
+    pack,
+)
 
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_speculator import DraftStep, TreeProposal, use_draft_graphs
 from vllm_ascend.worker.v2.spec_decode.dflash.process_ssd_worker import DraftSession
 from vllm_ascend.worker.v2.spec_decode.dflash.repair_draft import (
     RepairDraft,
+    _spine_indices,
     draft_vocabulary,
     pack_chains,
     pack_inputs,
@@ -281,6 +288,42 @@ def test_packed_placeholders_match_generic_forest(width):
     assert torch.equal(pack_inputs(actual, 97), pack_inputs(expected, 97))
 
 
+@pytest.mark.parametrize("precompute", [False, True])
+def test_linked_spines_scatter_around_anchors_and_ignore_padding(precompute):
+    draft = object.__new__(RepairDraft)
+    draft.worker = SimpleNamespace(parallel_drafting_token_id=101, vocab_size=128)
+    draft.policy = SimpleNamespace(rescore_nodes=0, branches=6, tips=2)
+    draft.spine_width = 5
+    draft.ar_topk = 2
+    draft.sizes = {"spines": 7, "secondary": 10}
+    draft.spine_indices = _spine_indices(3, 7, 5, "cpu") if precompute else {}
+    draft.buffers, draft.banks = {}, {}
+    draft.tree_handoff = False
+    draft._use_graph = lambda: True
+
+    def stage(name, layout, **kwargs):
+        draft.buffers[name] = pack_inputs(layout, 0)
+        return SimpleNamespace(output=torch.tensor([1, 2, 3, 4, 5, 6, 7]))
+
+    def replay(name, runner):
+        if name == "secondary":
+            size = draft.sizes[name]
+            ids = draft.buffers[name][:8 * (1 + size)].view(torch.long)[1:]
+            assert ids.tolist() == [11, 1, 2, 3, 4, 12, 5, 6, 7, 0]
+            table = torch.zeros((10, 6))
+            table[:, -1] = ids
+            runner.output = table, {}, {}
+
+    draft._stage = stage
+    draft._replay = replay
+    rows, scores, layout = draft.refill_and_score(
+        pack([], 3), [[0], [0, 2]], [11, 12], {99}, widths=[4, 3]
+    )
+    assert rows == [[1, 2, 3, 4], [5, 6, 7]]
+    assert [len(s.top) for s in scores] == [5, 4]
+    assert layout.visible[8] == [0, 2, 8, 9, 10, 11]
+
+
 def test_variable_refills_isolate_histories_and_drop_graph_padding():
     draft = object.__new__(RepairDraft)
     draft.worker = SimpleNamespace(parallel_drafting_token_id=101)
@@ -431,6 +474,31 @@ def test_lazy_predictions_stay_local_and_expand_only_on_exact_lookup(monkeypatch
     assert proposal == ([19, 18], [-1, 0, 0])
     session._prior = "r", 8, forecasts
     assert session._lookup("r", 8, 3, 5, 3) == (None, "short_successor")
+
+
+def test_lazy_leader_lookup_excludes_stops_and_matches_exact_parent(worker):
+    spec, batch = worker
+    policy = spec.policy.repair
+    policy.lazy_tail_trees = policy.lazy_repair_trees = policy.overlap_lookup = True
+    policy.fresh_topk = 4
+    spec.fresh_width = spec.capacity
+    spec.defer_repair = True
+    spec.num_speculative_steps = 2
+    spec.max_model_len = 64
+    spec.process.peek.return_value = []
+    spec._match_ssd_verification(batch, [[2, 3, 5]])
+    spec.process.result.assert_not_called()
+    assert spec._lookup_parent == 3
+
+    session = object.__new__(DraftSession)
+    pending = DeferredCorrection(
+        policy, 7, chain(5, [], ()), [1.0],
+        [(Exit(0, 8, 0.8), [[0.6, 0.4, 99, 18]])], (99,), [],
+    )
+    session._prior = "r", 8, [[3, 5, pending, None]]
+    proposal, outcome = session._lookup("r", 8, spec._lookup_parent, 5, 2)
+    assert outcome == "hits"
+    assert proposal == ([8, 18], [-1, 0, 1])
 
 
 def test_lazy_policy_keeps_eager_stop_aware_reply(worker):
@@ -619,6 +687,17 @@ def test_displaced_path_reorders_sampler_rows_and_rejects_sibling(worker, bonus)
     assert batch.positions[:2].tolist() == [8, 9]
     assert [x.tolist() for x in spec.gather] == [[1], [3]]
     spec.target_attention.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("allocation", ["harmonic", "calibrated"])
+def test_compact_draft_rejects_truncated_logits(allocation):
+    draft = object.__new__(RepairDraft)
+    draft.int8_head = draft.short_head = None
+    draft.policy = SimpleNamespace(tail_allocation=allocation)
+    draft.worker = SimpleNamespace(vocab_size=8, model=Mock())
+    draft.worker.model.compute_logits.return_value = SimpleNamespace(shape=(2, 7))
+    with pytest.raises(RuntimeError, match="full-vocabulary"):
+        draft._logits(Mock())
 
 
 def test_int8_draft_head_scales_each_hidden_row(monkeypatch):

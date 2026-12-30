@@ -433,9 +433,10 @@ class RepairTreeSpeculator(ProcessDFlexSSDSpeculator):
         if terminal or self.policy.repair.late == "chain":
             # A cancellation is a stage-boundary deadline, never a kernel abort.
             self.process.request("cancel", seq)
-        # Stop-free deferred tails live only in the worker, even for a ready
-        # score. The committed features can also travel via the blocking copy.
-        lazy = self.policy.repair.lazy_tail_trees and not stops
+        # A ready score can still refer to trees held only by the worker.
+        lazy = self.policy.repair.lazy_tail_trees and (
+            not stops or self.policy.repair.lazy_repair_trees
+        )
         if (
             self.policy.repair.overlap_lookup and not terminal and (self._stage_commit or lazy)
             and self._deferred_width(position, end, stops, None)
